@@ -3,6 +3,11 @@ import { PaneOutputRouter } from './paneOutputRouter'
 import { resolveWorkerPath } from '../workerPath'
 import { isValidSessionId, isValidTmuxTarget } from '../validators'
 import { logger } from '../logger'
+import { config } from '../config'
+import { SshTerminalProxy } from '../terminal'
+import { TerminalRuntime, createTerminalPeerData, type TerminalPeer } from './terminalRuntime'
+import { serializedPtySpawn } from './ptySpawnLock'
+import type { TerminalRuntimeOptions } from './terminalRuntimeTypes'
 /** Bounded observers survive transport replacement; agent panes never belong to a lease. */
 import type { ServerWebSocket } from 'bun'
 import type { ClientMessage } from '../../shared/types'
@@ -23,6 +28,7 @@ interface Lease {
   token: string
   access: BoardAccess
   worker: Worker | null
+  remotePeer: TerminalPeer | null
   owner: Socket | null
   epoch: number
   claim: number
@@ -53,11 +59,25 @@ export class TerminalLeases {
   // after disposal acknowledges; active + retiring + idle never exceeds 32.
   private idleWorkers: Worker[] = []
 
-  constructor(private notify: (message: { type: 'submit'; sessionId: string } | { type: 'group-created' } | { type: 'lease-created' | 'lease-removed'; id: string } | { type: 'fatal'; error: string }) => void) {}
+  private readonly remoteRuntime: TerminalRuntime
+
+  constructor(private notify: (message: { type: 'submit'; sessionId: string } | { type: 'group-created' } | { type: 'lease-created' | 'lease-removed'; id: string } | { type: 'fatal'; error: string }) => void,
+    remoteOptions: Pick<TerminalRuntimeOptions, 'createProxy' | 'capture'> = {},
+  ) {
+    const spawn = serializedPtySpawn(new Int32Array(this.ptySpawnLock))
+    this.remoteRuntime = new TerminalRuntime({
+      persistRemote: true,
+      getSession: id => this.sessions.find(session => session.id === id),
+      createProxy: options => new SshTerminalProxy({ ...options, spawn }),
+      ...remoteOptions,
+    })
+  }
 
   update(sessions: TerminalSession[], colors: boolean) {
     this.sessions = sessions
     this.colors = colors
+    config.terminalColorsEnabled = colors
+    this.remoteRuntime.reconcileSessions()
     for (const lease of this.leases.values()) this.post(lease, { type: 'sessions', sessions: sessions.filter(session => canUseSession(lease.access, session)), terminalColorsEnabled: colors })
   }
 
@@ -92,19 +112,59 @@ export class TerminalLeases {
       if (!lease) return true
     }
     if (lease.owner !== ws) return true
-    if (!lease.worker) {
-      if (message.type !== 'terminal-attach') return true
+    if (message.type === 'terminal-attach') {
       const session = this.sessions.find(session => session.id === message.sessionId)
       const target = message.tmuxTarget ?? session?.tmuxWindow
-      if (typeof message.sessionId !== 'string' || !isValidSessionId(message.sessionId) || !session || typeof target !== 'string' || !isValidTmuxTarget(target) || target !== session.tmuxWindow) {
+      if (!isValidSessionId(message.sessionId) || !session || typeof target !== 'string' || !isValidTmuxTarget(target) || target !== session.tmuxWindow) {
+        this.suspendRemote(lease)
+        this.post(lease, { type: 'resume', epoch: lease.epoch })
         this.send(ws, JSON.stringify({ type: 'terminal-error', sessionId: message.sessionId, attachId: message.attachId, code: 'ERR_INVALID_WINDOW', message: 'Invalid terminal attachment', retryable: false }))
         return true
       }
-      this.startWorker(lease)
+      if (session.remote && session.host) {
+        if (!lease.remotePeer) {
+          this.post(lease, { type: 'suspend' })
+          lease.remotePeer = this.createRemotePeer(lease)
+        }
+      } else {
+        const wasRemote = lease.remotePeer !== null
+        this.suspendRemote(lease)
+        if (!lease.worker) this.startWorker(lease)
+        else if (wasRemote) this.post(lease, { type: 'resume', epoch: lease.epoch })
+      }
     }
+    if (lease.remotePeer) {
+      lease.progressAt = performance.now()
+      return this.remoteRuntime.handle(lease.remotePeer, message)
+    }
+    if (!lease.worker) return true
     lease.progressAt = performance.now()
     this.post(lease, { type: 'message', epoch: lease.epoch, message })
     return true
+  }
+
+  private createRemotePeer(lease: Lease): TerminalPeer {
+    const peer: TerminalPeer = {
+      data: createTerminalPeerData(lease.id),
+      get readyState() { return lease.remotePeer === peer ? (lease.owner?.readyState ?? 3) : 3 },
+      send: payload => {
+        if (lease.remotePeer !== peer || !lease.owner) return
+        const session = this.sessions.find(session => session.id === peer.data.currentSessionId)
+        if (session && !canUseSession(lease.access, session)) {
+          this.suspendRemote(lease)
+          return
+        }
+        this.sendTerminal(lease.owner, payload)
+      },
+    }
+    return peer
+  }
+
+  private suspendRemote(lease: Lease) {
+    const peer = lease.remotePeer
+    if (!peer) return
+    lease.remotePeer = null
+    void this.remoteRuntime.dispose(peer)
   }
 
   revokeGrant(id: string) {
@@ -123,6 +183,7 @@ export class TerminalLeases {
   close(ws: Socket) {
     const lease = ws.data.lease
     if (!lease || lease.owner !== ws) return
+    this.suspendRemote(lease)
     lease.owner = null
     lease.detachedAt = performance.now()
     this.post(lease, { type: 'suspend' })
@@ -150,6 +211,7 @@ export class TerminalLeases {
     const lease = known ?? this.create(ws, claim, true)
     if (!lease) return
     if (known) {
+      this.suspendRemote(lease)
       const old = lease.owner
       lease.owner = ws
       lease.epoch++
@@ -172,7 +234,7 @@ export class TerminalLeases {
     if (this.leases.size + this.retiring.size >= MAX_LEASES) { this.overload(ws, 'Terminal capacity reached'); return null }
     const token = crypto.randomUUID()
     const id = crypto.randomUUID()
-    const lease: Lease = { id, token, access: ws.data.access ?? administrator, worker: null, owner: ws, epoch: 1, claim, retained, progressAt: performance.now(), detachedAt: null }
+    const lease: Lease = { id, token, access: ws.data.access ?? administrator, worker: null, remotePeer: null, owner: ws, epoch: 1, claim, retained, progressAt: performance.now(), detachedAt: null }
     this.leases.set(token, lease)
     this.notify({ type: 'lease-created', id })
     ws.data.lease = lease
@@ -190,7 +252,7 @@ export class TerminalLeases {
       if (message.type === 'pane-subscribe' || message.type === 'pane-release' || message.type === 'pane-credit') { this.paneOutput.handle(worker, message); return }
       if (message.type === 'send') {
         const owner = lease.owner
-        if (owner && message.epoch === lease.epoch) this.sendTerminal(owner, message.payload)
+        if (owner && !lease.remotePeer && message.epoch === lease.epoch) this.sendTerminal(owner, message.payload)
         this.post(lease, { type: 'credit', sequence: message.sequence })
       } else if (message.type === 'overflow') {
         if (lease.owner && message.epoch === lease.epoch) this.overload(lease.owner, 'Terminal output needs resynchronization')
@@ -257,6 +319,7 @@ export class TerminalLeases {
   private retire(lease: Lease) {
     if (!this.leases.delete(lease.token)) return
     this.notify({ type: 'lease-removed', id: lease.id })
+    this.suspendRemote(lease)
     lease.owner = null
     const worker = lease.worker
     if (!worker) return
@@ -289,6 +352,6 @@ export class TerminalLeases {
     clearInterval(this.timer)
     for (const lease of this.leases.values()) this.retire(lease)
     await Promise.allSettled(this.retiring)
-    await this.paneOutput.shutdown()
+    await Promise.all([this.paneOutput.shutdown(), this.remoteRuntime.shutdown()])
   }
 }

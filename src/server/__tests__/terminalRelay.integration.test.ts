@@ -90,7 +90,11 @@ describe('isolated terminal relay with real tmux', () => {
     const bin = path.join(dir, 'bin'); mkdirSync(bin)
     const realTmux = Bun.spawnSync(['which', 'tmux'], { env, stdout: 'pipe' }).stdout.toString().trim()
     writeFileSync(path.join(bin, 'tmux'), `#!/bin/sh\ncase "$*" in *new-session*) if [ -f "$RELAY_TEST_SLOW_START" ]; then touch "$RELAY_TEST_SLOW_START.entered"; while [ -f "$RELAY_TEST_SLOW_START" ]; do sleep 0.01; done; fi;; esac\nexec '${realTmux.replaceAll("'", "'\\''")}' "$@"\n`, { mode: 0o755 })
-    const childEnv = { ...env, PATH: `${bin}:${env.PATH}`, RELAY_TEST_SLOW_START: path.join(dir, 'slow'), RELAY_TEST_BLOCK: path.join(dir, 'dashboard-block'), RELAY_TEST_SESSIONS: JSON.stringify(sessions) }
+    const remote = tmux('new-window', '-t', 'relay-test', '-P', '-F', '#{window_id}', 'stty -echo; exec /bin/cat')
+    sessions.push({ ...sessions[0], id: `test-ssh:${remote}`, tmuxWindow: `relay-test:${remote}`, remote: true, host: 'test-ssh' })
+    // Exercise the real PTY and SSH proxy against the private tmux server.
+    writeFileSync(path.join(bin, 'ssh'), `#!/bin/sh\nfor argument do command="$argument"; done\nexec /bin/sh -c "$command"\n`, { mode: 0o755 })
+    const childEnv = { ...env, AGENTBOARD_REMOTE_ALLOW_ATTACH: 'true', PATH: `${bin}:${env.PATH}`, RELAY_TEST_SLOW_START: path.join(dir, 'slow'), RELAY_TEST_BLOCK: path.join(dir, 'dashboard-block'), RELAY_TEST_SESSIONS: JSON.stringify(sessions) }
     child = Bun.spawn([process.execPath, 'src/server/__tests__/fixtures/relayHost.ts'], { env: childEnv, stdout: 'pipe', stderr: Bun.file(path.join(dir, 'child.err')) })
     const reader = (child.stdout as ReadableStream<Uint8Array>).getReader(); let text = ''
     while (!url) {
@@ -202,4 +206,30 @@ describe('isolated terminal relay with real tmux', () => {
     second.ws.close(); await wait(1100)
     await expectOnlyAgentSession()
   }, PROGRESS_MS + 10_000)
+
+  test('stale browser lease expires while the SSH PTY keeps running with zero viewers', async () => {
+    const remote = sessions[2]
+    const first = await connect()
+    await first.attach(remote, 1)
+    const client = () => tmux('list-clients', '-F', '#{client_pid}')
+    const originalPid = client()
+    expect(originalPid).toMatch(/^\d+$/)
+
+    const deadline = performance.now() + PROGRESS_MS + 2500
+    while (!first.closed && performance.now() < deadline) await wait(20)
+    expect(first.closed).toBe(true)
+    expect(client()).toBe(originalPid)
+    tmux('send-keys', '-l', '-t', remote.tmuxWindow, 'while_no_viewers')
+    tmux('send-keys', '-t', remote.tmuxWindow, 'Enter')
+    await wait(100)
+
+    const second = await connect()
+    await second.attach(remote, 2)
+    expect(second.token).not.toBe(first.token)
+    expect(client()).toBe(originalPid)
+    expect(second.frames.map(frame => frame.type === 'terminal-output' ? frame.data : '').join('')).toContain('while_no_viewers')
+    await second.echo(remote, 2)
+    second.ws.close()
+  }, PROGRESS_MS + 10000)
+
 })

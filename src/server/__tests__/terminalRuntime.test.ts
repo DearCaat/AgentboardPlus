@@ -4,6 +4,7 @@ import type { ITerminalProxy, TerminalProxyOptions } from '../terminal'
 import { TerminalRuntime, createTerminalPeerData, type TerminalPeer } from '../relay/terminalRuntime'
 import { parseRelayBuffers } from '../relay/terminalRuntimeClipboard'
 import { config } from '../config'
+import { TerminalLeases } from '../relay/leases'
 
 function deferred() {
   let resolve!: () => void
@@ -55,7 +56,7 @@ class Proxy implements ITerminalProxy {
 const active: Array<{ runtime: TerminalRuntime; peer: TerminalPeer }> = []
 afterEach(async () => { for (const value of active.splice(0)) await value.runtime.dispose(value.peer) })
 
-function fixture() {
+function fixture(persistRemote = false) {
   const sessions = new Map<string, Session>(['A', 'B'].map((id, i) => [id, {
     id, name: id, tmuxWindow: `board:@${i}`, projectPath: '/tmp', status: 'unknown', lastActivity: '', createdAt: '', source: 'managed',
   }]))
@@ -70,6 +71,7 @@ function fixture() {
   let cancelHold: Promise<void> = Promise.resolve()
   const peer: TerminalPeer = { data: createTerminalPeerData('test'), readyState: 1, send: raw => messages.push(JSON.parse(raw)) }
   const runtime = new TerminalRuntime({
+    persistRemote,
     getSession: id => sessions.get(id),
     createProxy: options => { const proxy = new Proxy(options); proxy.beforeStart = startupHold; proxies.push(proxy); return proxy },
     capture: async target => { await captureHold; return `snapshot:${target}` },
@@ -405,4 +407,89 @@ test('switching through five windows keeps every SSH channel until the lease end
     await f.runtime.dispose(f.peer)
     expect(f.proxies.every(proxy => proxy.disposed)).toBe(true)
   } finally { config.remoteAllowAttach = allowed }
+})
+
+
+test('a new browser lease can attach to the same SSH process and read output produced without viewers', async () => {
+  const allowed = config.remoteAllowAttach
+  config.remoteAllowAttach = true
+  const f = fixture(true)
+  const replacement: TerminalPeer = {
+    data: createTerminalPeerData('replacement'),
+    readyState: 1,
+    send: raw => f.messages.push(JSON.parse(raw)),
+  }
+  try {
+    Object.assign(f.sessions.get('A')!, { remote: true, host: 'host-A' })
+    f.attach('A', 1)
+    await until(() => f.peer.data.inputReady)
+    const [proxy] = f.proxies
+    await f.runtime.dispose(f.peer)
+    expect(proxy.disposed).toBe(false)
+    f.messages.length = 0
+    proxy.options.onData('while-no-browser')
+    expect(f.messages).toHaveLength(0)
+
+    f.runtime.handle(replacement, { type: 'terminal-attach', sessionId: 'A', attachId: 2, cols: 80, rows: 24 })
+    await until(() => replacement.data.inputReady)
+    expect(f.proxies).toEqual([proxy])
+    expect(f.messages.map(frame => frame.data).join('')).toContain('while-no-browser')
+    f.runtime.handle(replacement, { type: 'terminal-input', sessionId: 'A', attachId: 2, data: 'after-reconnect' })
+    expect(proxy.writes).toEqual([{ target: 'board:@0', data: 'after-reconnect' }])
+  } finally {
+    f.sessions.delete('A')
+    f.runtime.reconcileSessions(replacement)
+    await f.runtime.dispose(replacement)
+    config.remoteAllowAttach = allowed
+  }
+})
+
+
+test('relay retirement leaves SSH running for a new viewer', async () => {
+  const allowed = config.remoteAllowAttach
+  config.remoteAllowAttach = true
+  const proxies: Proxy[] = []
+  const leases = new TerminalLeases(() => {}, {
+    createProxy: options => {
+      const proxy = new Proxy(options)
+      proxies.push(proxy)
+      return proxy
+    },
+    capture: async () => null,
+  })
+  function socket() {
+    const frames: Array<Record<string, unknown>> = []
+    const peer = {
+      readyState: 1,
+      data: { id: crypto.randomUUID(), lease: null, outputSerial: 0, outstandingBytes: 0, outstanding: new Map() },
+      getBufferedAmount: () => 0,
+      send(payload: string) { frames.push(JSON.parse(payload)); return payload.length },
+    } as unknown as Parameters<TerminalLeases['handle']>[0]
+    return { peer, frames }
+  }
+  try {
+    const sessionId = 'remote:@1'
+    leases.update([{ id: sessionId, tmuxWindow: 'board:@1', host: 'remote', remote: true }], true)
+    const first = socket()
+    leases.handle(first.peer, { type: 'terminal-attach', sessionId, attachId: 1 })
+    await until(() => first.frames.some(frame => frame.type === 'terminal-ready'))
+    leases.close(first.peer)
+    expect(proxies[0].disposed).toBe(false)
+    proxies[0].options.onData('after lease retirement')
+
+    const second = socket()
+    leases.handle(second.peer, { type: 'terminal-resume', claim: 1 })
+    leases.handle(second.peer, { type: 'terminal-attach', sessionId, attachId: 2 })
+    await until(() => second.frames.some(frame => frame.type === 'terminal-ready'))
+    expect(proxies).toHaveLength(1)
+    expect(second.frames.map(frame => frame.data).join('')).toContain('after lease retirement')
+    leases.handle(first.peer, { type: 'terminal-input', sessionId, attachId: 1, data: 'old' })
+    leases.handle(second.peer, { type: 'terminal-input', sessionId, attachId: 2, data: 'new' })
+    expect(proxies[0].writes).toEqual([{ target: 'board:@1', data: 'new' }])
+    leases.update([], true)
+    await until(() => proxies[0].disposed)
+  } finally {
+    await leases.shutdown()
+    config.remoteAllowAttach = allowed
+  }
 })

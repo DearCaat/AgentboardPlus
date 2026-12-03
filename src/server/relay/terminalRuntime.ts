@@ -13,9 +13,11 @@ import { isValidSessionId, isValidTmuxTarget } from '../validators'
 import { armRelayClipboard, startRelayClipboard, stopRelayClipboard } from './terminalRuntimeClipboard'
 import { cancelTerminalCopyMode, captureTerminalScreen, checkTerminalCopyMode, runTerminalTmux } from './terminalRuntimeCommands'
 import { remoteSshOptions } from '../sshOptions'
-import { matchesAttach, matchesTerminalIdentity, terminalIdentity, sendTerminal, type TerminalMessage, type TerminalPeer, type TerminalRuntimeOptions, type TerminalIdentity } from './terminalRuntimeTypes'
+import { matchesAttach, matchesTerminalIdentity, terminalIdentity, sendTerminal, createTerminalPeerData, type TerminalMessage, type TerminalPeer, type TerminalRuntimeOptions, type TerminalIdentity } from './terminalRuntimeTypes'
 export { createTerminalPeerData } from './terminalRuntimeTypes'
 export type { TerminalPeer, TerminalPeerData, TerminalRuntimeOptions } from './terminalRuntimeTypes'
+
+const MAX_PERSISTENT_SSH_TERMINALS = 32
 
 const COMMANDS = new Set(['terminal-attach', 'terminal-detach', 'terminal-input', 'terminal-paste', 'terminal-resize', 'tmux-cancel-copy-mode', 'tmux-check-copy-mode'])
 
@@ -30,11 +32,13 @@ interface OpenRemoteTerminal {
   proxy: ITerminalProxy
   screen: RemoteScreen
   started: Promise<void>
+  viewers: Set<TerminalPeer>
 }
 
 export class TerminalRuntime {
   private readonly clipboard: NonNullable<TerminalRuntimeOptions['clipboard']>
   private readonly remoteTerminals = new WeakMap<TerminalPeer, Map<string, OpenRemoteTerminal>>()
+  private readonly persistentRemotes = new Map<string, OpenRemoteTerminal>()
   private readonly pendingCopyMode = new WeakMap<TerminalPeer, Promise<void>>()
 
   constructor(private readonly options: TerminalRuntimeOptions) {
@@ -49,6 +53,9 @@ export class TerminalRuntime {
     if (message.type === 'terminal-attach') {
       const id = message.attachId
       if (id !== undefined && !(typeof id === 'number' && Number.isSafeInteger(id) && id >= 0)) return true
+      if (this.options.persistRemote && peer.data.currentSessionId !== message.sessionId) {
+        this.releaseSize(peer, peer.data.terminal)
+      }
       const sequence = ++peer.data.terminalAttachSeq
       peer.data.attachId = id
       peer.data.inputReady = false
@@ -102,7 +109,7 @@ export class TerminalRuntime {
         }
       })
     } else if (message.type === 'terminal-resize' && this.dimensions(message.cols, message.rows)) {
-      const remote = this.remoteTerminals.get(peer)?.get(session.id)
+      const remote = this.remoteCache(peer)?.get(session.id)
       if (remote) this.resizeRemote(remote, message)
       else peer.data.terminal?.resize(message.cols, message.rows)
     }
@@ -122,6 +129,10 @@ export class TerminalRuntime {
   }
 
   private releaseSize(peer: TerminalPeer, terminal: ITerminalProxy | null): void {
+    if (terminal && this.options.persistRemote && peer.data.terminalHost) {
+      const remote = [...this.persistentRemotes.values()].find(entry => entry.proxy === terminal)
+      if (!remote?.viewers.delete(peer) || remote.viewers.size > 0) return
+    }
     void terminal?.setSizeParticipation?.(false).catch(error => {
       logger.warn('terminal_background_size_failed', { connectionId: peer.data.connectionId, error: String(error) })
     })
@@ -154,7 +165,7 @@ export class TerminalRuntime {
       remote.screen.terminal.dispose()
       terminals.add(remote.proxy)
     }
-    if (peer.data.terminal) terminals.add(peer.data.terminal)
+    if (peer.data.terminal && !(this.options.persistRemote && peer.data.terminalHost)) terminals.add(peer.data.terminal)
     this.remoteTerminals.delete(peer)
     peer.data.terminal = null
     peer.data.terminalHost = null
@@ -180,6 +191,10 @@ export class TerminalRuntime {
     return typeof cols === 'number' && typeof rows === 'number' && Number.isInteger(cols) && Number.isInteger(rows) && cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000
   }
 
+  private remoteCache(peer: TerminalPeer): Map<string, OpenRemoteTerminal> | undefined {
+    return this.options.persistRemote ? this.persistentRemotes : this.remoteTerminals.get(peer)
+  }
+
   private makeProxy(peer: TerminalPeer, session: TerminalSession, screen?: RemoteScreen): ITerminalProxy {
     const host = session.remote ? session.host : undefined
     const options: TerminalProxyOptions = {
@@ -193,17 +208,27 @@ export class TerminalRuntime {
       onGroupedSessionCreated: this.options.onGroupedSessionCreated,
       ...(host ? { host, sshOptions: remoteSshOptions(host), commandTimeoutMs: config.remoteTimeoutMs, isolateRemoteWindow: true } : {}),
       onData: data => {
-        const publish = () => {
-          if (peer.data.terminal !== terminal || !peer.data.currentSessionId) return
-          if (!this.identityCurrent(peer, peer.data.currentSessionId)) return
-          sendTerminal(peer, { type: 'terminal-output', sessionId: peer.data.currentSessionId, data })
+        const publishTo = (viewer: TerminalPeer) => {
+          const id = viewer.data.currentSessionId
+          if (viewer.data.terminal !== terminal || !id || !this.identityCurrent(viewer, id)) return
+          sendTerminal(viewer, { type: 'terminal-output', sessionId: id, data })
         }
-        if (!screen) publish()
-        else if (screen.acceptsOutput) screen.terminal.write(data, publish)
+        if (!screen) publishTo(peer)
+        else if (screen.acceptsOutput) screen.terminal.write(data, () => {
+          if (this.options.persistRemote) {
+            const remote = this.persistentRemotes.get(session.id)
+            if (remote?.proxy === terminal) remote.viewers.forEach(publishTo)
+          } else publishTo(peer)
+        })
       },
       onExit: () => {
+        const remote = this.remoteCache(peer)?.get(session.id)
+        if (this.options.persistRemote && remote?.proxy === terminal) {
+          this.retireRemote(this.persistentRemotes, remote, true)
+          return
+        }
+        if (this.options.persistRemote && host) return
         const active = peer.data.terminal === terminal
-        const remote = this.remoteTerminals.get(peer)?.get(session.id)
         if (!active && remote?.proxy !== terminal) return
         const sessionId = peer.data.currentSessionId
         if (active) this.suspend(peer)
@@ -229,8 +254,34 @@ export class TerminalRuntime {
     }
   }
 
+  async shutdown(): Promise<void> {
+    await Promise.allSettled([...this.persistentRemotes.values()].map(remote => this.retireRemote(this.persistentRemotes, remote)))
+  }
+
+  private retireRemote(cache: Map<string, OpenRemoteTerminal>, remote: OpenRemoteTerminal, exited = false): Promise<void> {
+    if (cache.get(remote.identity.sessionId) !== remote) return Promise.resolve()
+    for (const viewer of remote.viewers) {
+      if (viewer.data.terminal !== remote.proxy) continue
+      this.suspend(viewer)
+      viewer.data.terminal = null
+      viewer.data.terminalHost = null
+      if (exited) this.error(viewer, remote.identity.sessionId, new Error('SSH tmux client exited'), 'ERR_TMUX_ATTACH_FAILED')
+      else this.invalid(viewer, remote.identity.sessionId, 'TerminalSession changed; attach again')
+    }
+    cache.delete(remote.identity.sessionId)
+    remote.screen.acceptsOutput = false
+    remote.screen.terminal.dispose()
+    return remote.proxy.dispose().catch(() => {})
+  }
+
   /** Retire channels whose windows have disappeared or changed identity. */
-  reconcileSessions(peer: TerminalPeer): void {
+  reconcileSessions(peer?: TerminalPeer): void {
+    for (const remote of this.persistentRemotes.values()) {
+      if (!matchesTerminalIdentity(remote.identity, this.options.getSession(remote.identity.sessionId))) {
+        void this.retireRemote(this.persistentRemotes, remote)
+      }
+    }
+    if (!peer || this.options.persistRemote) return
     for (const remote of this.remoteTerminals.get(peer)?.values() ?? []) {
       const latest = this.options.getSession(remote.identity.sessionId)
       if (matchesTerminalIdentity(remote.identity, latest)) continue
@@ -255,7 +306,7 @@ export class TerminalRuntime {
 
   private async openRemoteTerminal(peer: TerminalPeer, session: TerminalSession, remote: OpenRemoteTerminal): Promise<void> {
     const { proxy, identity } = remote
-    const ownsTerminal = () => this.remoteTerminals.get(peer)?.get(session.id) === remote
+    const ownsTerminal = () => this.remoteCache(peer)?.get(session.id) === remote
     if (!ownsTerminal()) return
     if (session.boardGrantId) {
       const live = await runTerminalTmux(['display-message', '-p', '-t', identity.target, TMUX_CLOSE_FORMAT], session.host)
@@ -290,29 +341,41 @@ export class TerminalRuntime {
     sequence: number,
     started: number,
   ): Promise<void> {
-    let cached = this.remoteTerminals.get(peer)
+    let cached = this.remoteCache(peer)
     if (!cached) {
       cached = new Map()
       this.remoteTerminals.set(peer, cached)
     }
     let remote = cached.get(session.id)
     if (remote && !matchesTerminalIdentity(remote.identity, session)) {
-      this.forgetProxy(peer, remote.proxy, remote)
-      void remote.proxy.dispose().catch(() => {})
+      if (this.options.persistRemote) void this.retireRemote(cached, remote)
+      else {
+        this.forgetProxy(peer, remote.proxy, remote)
+        void remote.proxy.dispose().catch(() => {})
+      }
       remote = undefined
     }
     const reused = remote?.screen.acceptsOutput === true && remote.proxy.isReady()
     if (!remote) {
+      if (this.options.persistRemote && cached.size >= MAX_PERSISTENT_SSH_TERMINALS) {
+        throw new TerminalProxyError('ERR_TMUX_ATTACH_FAILED', 'Background SSH terminal capacity reached', true)
+      }
       const terminal = new HeadlessTerminal({ allowProposedApi: true, scrollback: 0, logLevel: 'off' })
       const screen = { terminal, serializer: new SerializeAddon(), acceptsOutput: false }
       terminal.loadAddon(screen.serializer)
-      const proxy = this.makeProxy(peer, session, screen)
+      const proxyOwner = this.options.persistRemote
+        ? { data: createTerminalPeerData(crypto.randomUUID()), readyState: 3, send() {} }
+        : peer
+      const proxy = this.makeProxy(proxyOwner, session, screen)
       const started: Promise<void> = Promise.resolve().then(() => this.openRemoteTerminal(peer, session, opened)).catch(error => {
-        this.forgetProxy(peer, proxy, opened)
-        void proxy.dispose().catch(() => {})
+        if (this.options.persistRemote) void this.retireRemote(cached, opened)
+        else {
+          this.forgetProxy(peer, proxy, opened)
+          void proxy.dispose().catch(() => {})
+        }
         throw error
       })
-      const opened: OpenRemoteTerminal = { identity: terminalIdentity(session), proxy, screen, started }
+      const opened: OpenRemoteTerminal = { identity: terminalIdentity(session), proxy, screen, started, viewers: new Set() }
       cached.set(session.id, opened)
       if (this.dimensions(message.cols, message.rows)) {
         terminal.resize(message.cols!, message.rows!)
@@ -330,11 +393,6 @@ export class TerminalRuntime {
     await remote.started
     if (!this.current(peer, sequence) || cached.get(session.id) !== remote) return
     this.resizeRemote(remote, message)
-    // Updating the remote client's sizing can redraw the screen, but the
-    // current PTY can already accept input and display its latest output.
-    void proxy.setSizeParticipation?.(true).catch(error => {
-      logger.warn('terminal_foreground_size_failed', { connectionId: peer.data.connectionId, error: String(error) })
-    })
     // Queue the snapshot behind already received PTY writes. Subsequent writes
     // publish only after parsing, so they follow the snapshot on the wire.
     screen.terminal.write('', () => {
@@ -343,6 +401,10 @@ export class TerminalRuntime {
         this.reconcileSessions(peer)
         return
       }
+      if (this.options.persistRemote) remote.viewers.add(peer)
+      void proxy.setSizeParticipation?.(true).catch(error => {
+        logger.warn('terminal_foreground_size_failed', { connectionId: peer.data.connectionId, error: String(error) })
+      })
       this.bind(peer, identity, identity.target, screen.serializer.serialize())
       this.ready(peer, session, started, reused)
     })
