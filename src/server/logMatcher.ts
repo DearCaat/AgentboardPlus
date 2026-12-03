@@ -2006,7 +2006,7 @@ export function extractLastUserMessageFromLog(
 
 /** Read the latest user-facing reply, independent of prompts, tools and log metadata. */
 export function extractLastResponseTimestamp(logPath: string, harness: string | null): string | undefined {
-  if (harness !== 'codex' && harness !== 'claude' && harness !== 'claude-rp' && harness !== 'antigravity') return
+  if (harness !== 'codex' && harness !== 'claude' && harness !== 'claude-rp' && harness !== 'antigravity' && harness !== 'gemini') return
   for (const line of iterateLogLinesBackward(logPath, { maxScanBytes: 2 * 1024 * 1024 })) {
     try {
       const entry = JSON.parse(line)

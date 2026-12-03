@@ -24,6 +24,10 @@ describe('inferAgentType', () => {
     expect(inferAgentType('npx codex')).toBe('codex')
     expect(inferAgentType('codex --search')).toBe('codex')
     expect(inferAgentType('pi')).toBe('pi')
+    expect(inferAgentType('cpa-gemini')).toBe('gemini')
+    expect(inferAgentType('/usr/local/bin/cpa-gemini --model gemini4-neon --mode task')).toBe('gemini')
+    expect(inferAgentType("bash -lc 'cpa-gemini --resume sess-1'")).toBe('gemini')
+    expect(inferAgentType('echo cpa-gemini')).toBeUndefined()
   })
 
   test('detects omp binary and package invocations', () => {
@@ -58,6 +62,7 @@ describe('agentFamily', () => {
     expect(agentFamily('claude-rp')).toBe('claude')
     expect(agentFamily('pi')).toBe('pi')
     expect(agentFamily('omp')).toBe('omp')
+    expect(agentFamily('gemini')).toBe('gemini')
     expect(agentFamily(null)).toBeNull()
     expect(agentFamily(undefined)).toBeNull()
   })

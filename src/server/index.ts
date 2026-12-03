@@ -4727,6 +4727,9 @@ function getResumeCommandTemplate(agentType: AgentType): string {
   if (agentType === 'omp') {
     return config.ompResumeCmd
   }
+  if (agentType === 'gemini') {
+    return config.geminiResumeCmd
+  }
   return config.codexResumeCmd
 }
 

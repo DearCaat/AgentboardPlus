@@ -384,3 +384,25 @@ test('republishing a hosted artifact updates its label without another card', ()
   expect(result).toHaveLength(1)
   expect(result[0].label).toBe('Updated title')
 })
+
+test('extracts image attachments from cpa-gemini Claude-compatible user turns', () => {
+  const userLine = JSON.stringify({
+    type: 'user',
+    sessionId: 'gem-media-1',
+    cwd: '/tmp/proj',
+    timestamp: '2026-12-03T10:00:01Z',
+    message: {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Inspect this chart' },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG_B64 } },
+      ],
+    },
+  })
+  const items = extractMediaItems(userLine)
+  expect(items).toHaveLength(1)
+  expect(items[0]).toMatchObject({ kind: 'image', mediaType: 'image/png', data: PNG_B64 })
+  const scanned = extractSessionMedia(userLine)
+  expect(scanned).toHaveLength(1)
+  expect(scanned[0]).toMatchObject({ kind: 'image', mediaType: 'image/png', bytes: PNG_BYTES })
+})

@@ -334,8 +334,27 @@ describe('preset migration', () => {
 
   test('keeps a plain Antigravity command in current saved settings', async () => {
     const edited = DEFAULT_PRESETS.map(p => p.id === 'antigravity' ? { ...p, command: 'agy' } : p)
-    const { commandPresets } = await rehydratePresets(edited, 'antigravity', 11)
+    const { commandPresets } = await rehydratePresets(edited, 'antigravity', 12)
     expect(commandPresets).toEqual(edited)
+  })
+
+  test('adds Gemini to v11 settings while preserving edited commands and the custom default', async () => {
+    const custom = { id: 'custom-default', label: 'My Gemini task', command: 'bun run task', isBuiltIn: false }
+    const existing = [
+      ...DEFAULT_PRESETS.filter((p) => p.id !== 'gemini').map((p) =>
+        p.id === 'antigravity' ? { ...p, command: 'agy' } : p
+      ),
+      custom,
+    ]
+    const { commandPresets, defaultPresetId } = await rehydratePresets(existing, custom.id, 11)
+
+    expect(commandPresets).toEqual([
+      ...existing,
+      { id: 'gemini', label: 'Gemini', command: 'cpa-gemini', isBuiltIn: true, agentType: 'gemini' },
+    ])
+    expect(defaultPresetId).toBe(custom.id)
+    const persisted = JSON.parse(storage.getItem('agentboard-settings')!)
+    expect(persisted.version).toBe(12)
   })
 
   test('migrates v1 presets from baseCommand and modifiers', async () => {
@@ -382,7 +401,7 @@ describe('preset migration', () => {
     ])
     expect(defaultPresetId).toBe(custom.id)
     const persisted = JSON.parse(storage.getItem('agentboard-settings')!)
-    expect(persisted.version).toBe(11)
+    expect(persisted.version).toBe(12)
     await useSettingsStore.persist.rehydrate()
     expect(useSettingsStore.getState().commandPresets).toEqual(commandPresets)
   })
@@ -437,7 +456,7 @@ describe('preset migration', () => {
 describe('settings persistence migration', () => {
   test('runs the hibernating/history expansion rename for v5 persisted state', async () => {
     const options = useSettingsStore.persist.getOptions()
-    expect(options.version).toBe(11)
+    expect(options.version).toBe(12)
     if (!options.migrate) {
       throw new Error('Expected settings migration to be configured')
     }
@@ -497,7 +516,7 @@ describe('mobile autocorrect migration', () => {
         await useSettingsStore.persist.rehydrate()
         expect(useSettingsStore.getState().mobileAutocorrect).toBe(expected)
         const saved = JSON.parse(storage.getItem('agentboard-settings')!)
-        expect(saved.version).toBe(11)
+        expect(saved.version).toBe(12)
         expect(saved.state.mobileAutocorrect).toBe(expected)
         expect(saved.state).not.toHaveProperty('iosAutocorrect')
         expect(saved.state).not.toHaveProperty('androidAutocorrect')

@@ -20,6 +20,7 @@ export const YOLO_FLAGS: Record<AgentFamily, string | null> = {
   pi: null,
   antigravity: '--dangerously-skip-permissions',
   omp: '--auto-approve',
+  gemini: null,
 }
 
 /** All flag spellings recognized when detecting whether a command is already yolo. */
@@ -41,6 +42,7 @@ const YOLO_FLAG_ALIASES: Record<AgentFamily, string[]> = {
   pi: [],
   antigravity: ['--dangerously-skip-permissions'],
   omp: ['--auto-approve', '--approval-mode yolo', '--approval-mode=yolo'],
+  gemini: [],
 }
 
 export function yoloFlagFor(agentType: AgentType | null | undefined): string | null {

@@ -120,6 +120,20 @@ function OmpIcon({ className }: { className?: string }) {
   )
 }
 
+function GeminiIcon({ className }: { className?: string }) {
+  // Google Gemini four-pointed sparkle mark on a 24x24 square viewBox.
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M12 2C12.35 7.35 16.65 11.65 22 12C16.65 12.35 12.35 16.65 12 22C11.65 16.65 7.35 12.35 2 12C7.35 11.65 11.65 7.35 12 2Z" />
+    </svg>
+  )
+}
+
 type IconComponent = ({ className }: { className?: string }) => JSX.Element
 
 /** Prefix patterns mapped to icons - order matters, first match wins */
@@ -128,6 +142,8 @@ const iconPrefixes: [string, IconComponent][] = [
   ['codex', OpenAIIcon],
   ['antigravity', AntigravityIcon],
   ['agy', AntigravityIcon],
+  ['gemini', GeminiIcon],
+  ['cpa-gemini', GeminiIcon],
   ['omp', OmpIcon],
   ['pi', PiIcon],
   ['devin', DevinIcon],

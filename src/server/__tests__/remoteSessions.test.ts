@@ -234,6 +234,38 @@ describe('parseTmuxWindows', () => {
     expect(sessions[2].agentSessionId).toBeUndefined()
   })
 
+  test('parses cpa-gemini --resume session IDs on remote windows', () => {
+    const uuid = '1f041e8e-64eb-46ab-a33f-fc96bb27ae34'
+    const hexId = '45bc2eead3d049a789e879e5442a28d6'
+    const output = [
+      windowLine([
+        'gemini',
+        '0',
+        '@1',
+        'gemini-win',
+        '/work',
+        '1706745600',
+        '1706745000',
+        `cpa-gemini --model gemini4-neon --resume ${uuid}`,
+      ]),
+      windowLine([
+        'gemini',
+        '1',
+        '@2',
+        'gemini-hex',
+        '/work',
+        '1706745600',
+        '1706745000',
+        `cpa-gemini --resume=${hexId}`,
+      ]),
+    ].join('\n')
+    const sessions = parseTmuxWindows('remote-host', output, defaultPrefix, noPrefixes)
+    expect(sessions[0].agentType).toBe('gemini')
+    expect(sessions[0].agentSessionId).toBe(uuid)
+    expect(sessions[1].agentType).toBe('gemini')
+    expect(sessions[1].agentSessionId).toBe(hexId)
+  })
+
   test('parses valid tmux output with multiple windows', () => {
     const output = [
       windowLine(['main', '0', '@1', 'window-name', '/home/user/project', '1706745600', '1706745000', 'claude']),

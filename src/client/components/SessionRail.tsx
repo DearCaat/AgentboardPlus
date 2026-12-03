@@ -43,7 +43,7 @@ import { translateServerError, useLocale, useTranslation } from '../locale'
 
 const harnessLabels: Record<string, string> = {
   codex: 'Codex', claude: 'Claude Code', 'claude-rp': 'Claude RP', pi: 'Pi',
-  grok: 'Grok', devin: 'Devin', omp: 'OMP', antigravity: 'Antigravity',
+  grok: 'Grok', devin: 'Devin', omp: 'OMP', antigravity: 'Antigravity', gemini: 'Gemini',
 }
 
 interface SessionRailProps {

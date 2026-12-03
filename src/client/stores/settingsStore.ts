@@ -63,6 +63,7 @@ export const DEFAULT_PRESETS: CommandPreset[] = [
   { id: 'devin', label: 'Devin', command: 'devin', isBuiltIn: true, agentType: 'devin' },
   { id: 'omp', label: 'OMP', command: 'omp', isBuiltIn: true, agentType: 'omp' },
   ANTIGRAVITY_PRESET,
+  { id: 'gemini', label: 'Gemini', command: 'cpa-gemini', isBuiltIn: true, agentType: 'gemini' },
 ]
 
 // Validation and helper functions
@@ -74,7 +75,7 @@ export function isValidPreset(p: unknown): p is CommandPreset {
     typeof obj.label === 'string' && obj.label.trim().length >= 1 && obj.label.length <= 64 &&
     typeof obj.command === 'string' && obj.command.trim().length >= 1 && obj.command.length <= 1024 &&
     typeof obj.isBuiltIn === 'boolean' &&
-    (obj.agentType === undefined || obj.agentType === 'claude' || obj.agentType === 'codex' || obj.agentType === 'pi' || obj.agentType === 'devin' || obj.agentType === 'grok' || obj.agentType === 'antigravity' || obj.agentType === 'omp' || obj.agentType === 'claude-rp')
+    (obj.agentType === undefined || obj.agentType === 'claude' || obj.agentType === 'codex' || obj.agentType === 'pi' || obj.agentType === 'devin' || obj.agentType === 'grok' || obj.agentType === 'antigravity' || obj.agentType === 'omp' || obj.agentType === 'claude-rp' || obj.agentType === 'gemini')
   )
 }
 
@@ -307,7 +308,7 @@ export const useSettingsStore = create<SettingsState>()(
     {
       name: 'agentboard-settings',
       storage: createJSONStorage(() => safeStorage),
-      version: 11,
+      version: 12,
       migrate: (persistedState: unknown, version: number) => {
         const state = persistedState as Record<string, unknown>
         // This preference is device-local: retain only this platform's old choice.
@@ -408,8 +409,8 @@ export const useSettingsStore = create<SettingsState>()(
           version < 11 ? validPresets.map(migrateLegacyAntigravityPreset) : validPresets
         )
 
-        if (version < 11) {
-          console.info(`[agentboard:settings] Migrated from v${version} to v11`)
+        if (version < 12) {
+          console.info(`[agentboard:settings] Migrated from v${version} to v12`)
         }
 
         return {

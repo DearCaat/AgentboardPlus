@@ -581,7 +581,9 @@ function parseTmuxWindows(
     const agentSessionId = agentType && agentType === launchedAgentType
       ? (agentType === 'antigravity'
           ? normalizedCommand.match(/(?:^|\s)--conversation(?:\s+|=)['"]?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:['"]|\s|$)/i)?.[1]
-          : normalizedCommand.match(/^(?:exec\s+)?(?:[^\s]*\/)?(?:codex\s+resume|claude\s+--resume)\s+['"]?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:['"]|\s|$)/i)?.[1])
+          : agentType === 'gemini'
+            ? normalizedCommand.match(/(?:^|\s)--resume(?:\s+|=)['"]?([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:['"]|\s|$)/i)?.[1]
+            : normalizedCommand.match(/^(?:exec\s+)?(?:[^\s]*\/)?(?:codex\s+resume|claude\s+--resume)\s+['"]?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:['"]|\s|$)/i)?.[1])
       : undefined
     const id = buildRemoteSessionId(host, sessionName, windowIndex, windowId)
     if (paneKeys && (!agentType || agentType === 'claude' || agentType === 'claude-rp' || agentType === 'codex' || agentType === 'antigravity') &&

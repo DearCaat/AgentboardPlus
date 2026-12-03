@@ -79,6 +79,15 @@ function getGrokHomeDir(): string {
   return path.join(getHomeDir(), '.grok')
 }
 
+function getGeminiSessionsDir(): string {
+  const override = process.env.CPA_GEMINI_SESSIONS_DIR
+  if (override && override.trim()) {
+    const normalized = normalizeProjectPath(override)
+    return normalized || override.trim()
+  }
+  return path.join(getHomeDir(), '.cpa-gemini', 'sessions')
+}
+
 // oh-my-pi (omp) resolves its agent dir as:
 //   PI_CODING_AGENT_DIR (absolute override)
 //   else ~/<PI_CONFIG_DIR || ".omp">/agent
@@ -120,10 +129,13 @@ export function getLogSearchDirs(): string[] {
     path.join(getGrokHomeDir(), 'sessions'),
     getOmpSessionsDir(),
     antigravityBrain(),
+    getGeminiSessionsDir(),
   ]
 }
 
 export function getLogWatchParentDirs(): string[] {
+  const geminiSessions = getGeminiSessionsDir()
+  const geminiParent = path.dirname(geminiSessions)
   return [
     getClaudeConfigDir(),
     getCodexHomeDir(),
@@ -132,6 +144,7 @@ export function getLogWatchParentDirs(): string[] {
     getGrokHomeDir(),
     path.dirname(getOmpSessionsDir()),
     antigravityHome(),
+    geminiParent === getHomeDir() ? geminiSessions : geminiParent,
   ]
 }
 
@@ -168,6 +181,7 @@ export function scanAllLogDirs(): string[] {
   const devinRoot = getDevinLogOutDir()
   const grokRoot = path.join(getGrokHomeDir(), 'sessions')
   const ompRoot = getOmpSessionsDir()
+  const geminiRoot = getGeminiSessionsDir()
 
   paths.push(...scanDirForJsonl(claudeRoot, 3))
   paths.push(...scanDirForJsonl(codexRoot, 4))
@@ -179,6 +193,7 @@ export function scanAllLogDirs(): string[] {
   paths.push(...scanDirForJsonl(grokRoot, 3, 'chat_history.jsonl'))
   paths.push(...scanDirForJsonl(ompRoot, 4))
   paths.push(...scanDirForJsonl(antigravityBrain(), 3, 'transcript.jsonl').filter(file => !isAntigravityAuxiliaryFile(file)))
+  paths.push(...scanDirForJsonl(geminiRoot, 2))
 
   return paths
 }
@@ -286,6 +301,7 @@ export function inferAgentTypeFromPath(logPath: string): AgentType | null {
   const grokRoot = path.resolve(getGrokHomeDir())
   const ompRoot = path.resolve(getOmpAgentDir())
   const ompSessionsRoot = path.resolve(getOmpSessionsDir())
+  const geminiRoot = path.resolve(getGeminiSessionsDir())
 
   // omp before pi: PI_CODING_AGENT_DIR may point anywhere, including under .pi
   // Check the sessions root too — the XDG redirect moves it outside the agent dir.
@@ -296,6 +312,7 @@ export function inferAgentTypeFromPath(logPath: string): AgentType | null {
     return 'omp'
   }
   if (antigravitySessionId(logPath)) return 'antigravity'
+  if (normalized.startsWith(geminiRoot + path.sep)) return 'gemini'
   if (normalized.startsWith(claudeRoot + path.sep)) return 'claude'
   if (normalized.startsWith(codexRoot + path.sep)) return 'codex'
   if (normalized.startsWith(piRoot + path.sep)) return 'pi'
@@ -304,6 +321,7 @@ export function inferAgentTypeFromPath(logPath: string): AgentType | null {
 
   const fallback = logPath.replace(/\\/g, '/')
   if (fallback.includes('/.omp/')) return 'omp'
+  if (fallback.includes('/.cpa-gemini/')) return 'gemini'
   if (fallback.includes('/.claude/')) return 'claude'
   if (fallback.includes('/.codex/')) return 'codex'
   if (fallback.includes('/.pi/')) return 'pi'

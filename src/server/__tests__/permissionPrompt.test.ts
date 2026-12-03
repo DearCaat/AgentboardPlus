@@ -95,4 +95,15 @@ describe('detectsPermissionPrompt', () => {
 
     expect(detectsPermissionPrompt(content)).toBe(true)
   })
+
+  test('matches cpa-gemini confirmation prompt', () => {
+    const content = [
+      'Approve this action?',
+      '❯ 1. Yes',
+      '  2. No',
+      'Enter to select · Esc to cancel',
+    ].join('\n')
+
+    expect(detectsPermissionPrompt(content)).toBe(true)
+  })
 })

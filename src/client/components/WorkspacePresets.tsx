@@ -7,7 +7,7 @@ import { translateServerError, useLocale, useTranslation } from '../locale'
 const endpoint = '/api/workspace/presets'
 const harnesses: ReadonlyArray<[AgentType, string]> = [
   ['codex', 'Codex'], ['claude', 'Claude Code'], ['claude-rp', 'Claude RP'],
-  ['grok', 'Grok'], ['devin', 'Devin'], ['pi', 'Pi'], ['omp', 'OMP'], ['antigravity', 'Antigravity'],
+  ['grok', 'Grok'], ['devin', 'Devin'], ['pi', 'Pi'], ['omp', 'OMP'], ['antigravity', 'Antigravity'], ['gemini', 'Gemini'],
 ]
 
 interface Preset {
