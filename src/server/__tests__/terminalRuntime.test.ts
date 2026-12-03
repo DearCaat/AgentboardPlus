@@ -56,7 +56,7 @@ class Proxy implements ITerminalProxy {
 const active: Array<{ runtime: TerminalRuntime; peer: TerminalPeer }> = []
 afterEach(async () => { for (const value of active.splice(0)) await value.runtime.dispose(value.peer) })
 
-function fixture(persistRemote = false) {
+function fixture() {
   const sessions = new Map<string, Session>(['A', 'B'].map((id, i) => [id, {
     id, name: id, tmuxWindow: `board:@${i}`, projectPath: '/tmp', status: 'unknown', lastActivity: '', createdAt: '', source: 'managed',
   }]))
@@ -71,7 +71,6 @@ function fixture(persistRemote = false) {
   let cancelHold: Promise<void> = Promise.resolve()
   const peer: TerminalPeer = { data: createTerminalPeerData('test'), readyState: 1, send: raw => messages.push(JSON.parse(raw)) }
   const runtime = new TerminalRuntime({
-    persistRemote,
     getSession: id => sessions.get(id),
     createProxy: options => { const proxy = new Proxy(options); proxy.beforeStart = startupHold; proxies.push(proxy); return proxy },
     capture: async target => { await captureHold; return `snapshot:${target}` },
@@ -410,42 +409,7 @@ test('switching through five windows keeps every SSH channel until the lease end
 })
 
 
-test('a new browser lease can attach to the same SSH process and read output produced without viewers', async () => {
-  const allowed = config.remoteAllowAttach
-  config.remoteAllowAttach = true
-  const f = fixture(true)
-  const replacement: TerminalPeer = {
-    data: createTerminalPeerData('replacement'),
-    readyState: 1,
-    send: raw => f.messages.push(JSON.parse(raw)),
-  }
-  try {
-    Object.assign(f.sessions.get('A')!, { remote: true, host: 'host-A' })
-    f.attach('A', 1)
-    await until(() => f.peer.data.inputReady)
-    const [proxy] = f.proxies
-    await f.runtime.dispose(f.peer)
-    expect(proxy.disposed).toBe(false)
-    f.messages.length = 0
-    proxy.options.onData('while-no-browser')
-    expect(f.messages).toHaveLength(0)
-
-    f.runtime.handle(replacement, { type: 'terminal-attach', sessionId: 'A', attachId: 2, cols: 80, rows: 24 })
-    await until(() => replacement.data.inputReady)
-    expect(f.proxies).toEqual([proxy])
-    expect(f.messages.map(frame => frame.data).join('')).toContain('while-no-browser')
-    f.runtime.handle(replacement, { type: 'terminal-input', sessionId: 'A', attachId: 2, data: 'after-reconnect' })
-    expect(proxy.writes).toEqual([{ target: 'board:@0', data: 'after-reconnect' }])
-  } finally {
-    f.sessions.delete('A')
-    f.runtime.reconcileSessions(replacement)
-    await f.runtime.dispose(replacement)
-    config.remoteAllowAttach = allowed
-  }
-})
-
-
-test('relay retirement leaves SSH running for a new viewer', async () => {
+test('retained SSH stays private to its browser and switching windows releases the old proxy', async () => {
   const allowed = config.remoteAllowAttach
   config.remoteAllowAttach = true
   const proxies: Proxy[] = []
@@ -457,7 +421,7 @@ test('relay retirement leaves SSH running for a new viewer', async () => {
     },
     capture: async () => null,
   })
-  function socket() {
+  function createSocket() {
     const frames: Array<Record<string, unknown>> = []
     const peer = {
       readyState: 1,
@@ -469,25 +433,34 @@ test('relay retirement leaves SSH running for a new viewer', async () => {
   }
   try {
     const sessionId = 'remote:@1'
-    leases.update([{ id: sessionId, tmuxWindow: 'board:@1', host: 'remote', remote: true }], true)
-    const first = socket()
-    leases.handle(first.peer, { type: 'terminal-attach', sessionId, attachId: 1 })
-    await until(() => first.frames.some(frame => frame.type === 'terminal-ready'))
-    leases.close(first.peer)
-    expect(proxies[0].disposed).toBe(false)
-    proxies[0].options.onData('after lease retirement')
-
-    const second = socket()
+    const otherWindow = 'remote:@2'
+    leases.update([
+      { id: sessionId, tmuxWindow: 'board:@1', host: 'remote', remote: true },
+      { id: otherWindow, tmuxWindow: 'board:@2', host: 'remote', remote: true },
+    ], true)
+    const first = createSocket()
+    const second = createSocket()
+    const attach = async (socket: ReturnType<typeof createSocket>, id: string, attachId: number, cols: number, rows: number) => {
+      leases.handle(socket.peer, { type: 'terminal-attach', sessionId: id, attachId, cols, rows })
+      await until(() => socket.frames.some(frame => frame.type === 'terminal-ready' && frame.attachId === attachId))
+    }
+    leases.handle(first.peer, { type: 'terminal-resume', claim: 1 })
+    await attach(first, sessionId, 1, 120, 40)
     leases.handle(second.peer, { type: 'terminal-resume', claim: 1 })
-    leases.handle(second.peer, { type: 'terminal-attach', sessionId, attachId: 2 })
-    await until(() => second.frames.some(frame => frame.type === 'terminal-ready'))
-    expect(proxies).toHaveLength(1)
-    expect(second.frames.map(frame => frame.data).join('')).toContain('after lease retirement')
-    leases.handle(first.peer, { type: 'terminal-input', sessionId, attachId: 1, data: 'old' })
-    leases.handle(second.peer, { type: 'terminal-input', sessionId, attachId: 2, data: 'new' })
-    expect(proxies[0].writes).toEqual([{ target: 'board:@1', data: 'new' }])
+    await attach(second, sessionId, 1, 48, 20)
+    const [desktop, mobile] = proxies
+    expect(desktop.dimensions).toEqual([[120, 40]])
+    expect(mobile.dimensions).toEqual([[48, 20]])
+    expect(desktop.options.sessionName).not.toBe(mobile.options.sessionName)
+    leases.handle(second.peer, { type: 'terminal-resize', sessionId, attachId: 1, cols: 50, rows: 22 })
+    expect(desktop.dimensions).toEqual([[120, 40]])
+    expect(mobile.dimensions.at(-1)).toEqual([50, 22])
+    await attach(second, otherWindow, 2, 50, 22)
+    expect(mobile.disposed).toBe(true)
+    expect(desktop.disposed).toBe(false)
+    expect(proxies.filter(proxy => !proxy.disposed)).toHaveLength(2)
     leases.update([], true)
-    await until(() => proxies[0].disposed)
+    await until(() => proxies.every(proxy => proxy.disposed))
   } finally {
     await leases.shutdown()
     config.remoteAllowAttach = allowed

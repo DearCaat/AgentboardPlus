@@ -44,7 +44,7 @@ export interface TerminalPeer {
 }
 
 export interface TerminalRuntimeOptions {
-  persistRemote?: boolean
+  singleRemote?: boolean
   getSession(id: string): TerminalSession | undefined
   onGroupedSessionCreated?: () => void
   onSubmit?: (sessionId: string) => void
