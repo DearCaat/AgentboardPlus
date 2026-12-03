@@ -291,7 +291,7 @@ export class TerminalLeases {
     this.send(ws, JSON.stringify({ type: 'terminal-lease', token: lease.token }))
   }
 
-  private create(ws: Socket, claim: number, retained: boolean, token = crypto.randomUUID()): Lease | null {
+  private create(ws: Socket, claim: number, retained: boolean, token: string = crypto.randomUUID()): Lease | null {
     this.sweep()
     if (this.leases.size + this.retiring.size >= MAX_LEASES) {
       const idle = [...this.leases.values()].find(lease => !lease.owner)
