@@ -101,6 +101,8 @@ async function main() {
       // Activity scan tests spy on Date.now and file I/O.
       'sessionActivity.test.ts',
       'terminalLeases.test.ts',
+      // Remote attach fixtures toggle config.remoteAllowAttach in their process.
+      'terminalRuntime.test.ts',
       'persistenceOwnership.test.ts',
       'persistenceRoutes.test.ts',
       // Entry-point tests patch Bun.serve/Bun.spawnSync/process.exit while
