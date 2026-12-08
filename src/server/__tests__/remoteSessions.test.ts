@@ -1024,18 +1024,41 @@ describe('cleanupRemoteContentCache', () => {
   })
 })
 
+function withSshEnv(overrides: Record<string, string | undefined>, fn: () => void) {
+  const keys = [
+    'AGENTBOARD_REMOTE_SSH_MULTIPLEX',
+    'AGENTBOARD_REMOTE_SSH_CONNECT_TIMEOUT',
+    'AGENTBOARD_REMOTE_SSH_KEEPALIVE_INTERVAL',
+    'AGENTBOARD_REMOTE_SSH_KEEPALIVE_COUNT',
+  ]
+  const saved = new Map<string, string | undefined>(keys.map(k => [k, process.env[k]]))
+  for (const k of keys) delete process.env[k]
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === undefined) delete process.env[k]
+    else process.env[k] = v
+  }
+  try {
+    fn()
+  } finally {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+  }
+}
+
 describe('remoteSshOptions channel isolation and keepalive', () => {
-  test('isolates control and pty ControlPath sockets and enforces 15s keepalive', () => {
-    const saved = process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
-    delete process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
-    try {
+  test('isolates control and pty ControlPath sockets and enforces default 15s connect timeout and 30s x 6 keepalive', () => {
+    withSshEnv({}, () => {
       const ctl = remoteSshOptions('remote-host', [], 'control')
       const pty = remoteSshOptions('remote-host', [], 'pty')
 
-      expect(ctl.join(' ')).toContain('ServerAliveInterval=15')
-      expect(ctl.join(' ')).toContain('ServerAliveCountMax=3')
-      expect(pty.join(' ')).toContain('ServerAliveInterval=15')
-      expect(pty.join(' ')).toContain('ServerAliveCountMax=3')
+      for (const opts of [ctl, pty]) {
+        const joined = opts.join(' ')
+        expect(joined).toContain('ConnectTimeout=15')
+        expect(joined).toContain('ServerAliveInterval=30')
+        expect(joined).toContain('ServerAliveCountMax=6')
+      }
 
       const ctlPath = ctl.find(arg => arg.startsWith('ControlPath='))
       const ptyPath = pty.find(arg => arg.startsWith('ControlPath='))
@@ -1044,23 +1067,66 @@ describe('remoteSshOptions channel isolation and keepalive', () => {
         expect(ptyPath).toMatch(/^ControlPath=\/tmp\/agentboard-ssh-\d+\/pty-[0-9a-f]{12}-%C$/)
         expect(ctlPath).not.toBe(ptyPath)
       }
-    } finally {
-      if (saved === undefined) delete process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
-      else process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX = saved
-    }
+    })
   })
 
-  test('keeps ServerAliveInterval=15 even when multiplexing is disabled', () => {
-    const saved = process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
-    process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX = '0'
-    try {
+  test('keeps default ConnectTimeout=15 and ServerAliveInterval=30 when multiplexing is disabled', () => {
+    withSshEnv({ AGENTBOARD_REMOTE_SSH_MULTIPLEX: '0' }, () => {
       const opts = remoteSshOptions('remote-host', [], 'control')
-      expect(opts.join(' ')).toContain('ServerAliveInterval=15')
-      expect(opts.join(' ')).toContain('ServerAliveCountMax=3')
+      expect(opts.join(' ')).toContain('ConnectTimeout=15')
+      expect(opts.join(' ')).toContain('ServerAliveInterval=30')
+      expect(opts.join(' ')).toContain('ServerAliveCountMax=6')
       expect(opts.some(arg => arg.startsWith('ControlPath='))).toBe(false)
-    } finally {
-      if (saved === undefined) delete process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
-      else process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX = saved
+    })
+  })
+
+  test('places extra SSH options before default ConnectTimeout and ServerAlive settings (OpenSSH first-wins)', () => {
+    withSshEnv({}, () => {
+      const extra = ['-o', 'ConnectTimeout=42', '-o', 'ServerAliveInterval=90', '-o', 'ServerAliveCountMax=10']
+      const opts = remoteSshOptions('remote-host', extra, 'control')
+      expect(opts.indexOf('BatchMode=yes')).toBeLessThan(opts.indexOf('ConnectTimeout=42'))
+      expect(opts.indexOf('ConnectTimeout=42')).toBeLessThan(opts.indexOf('ConnectTimeout=15'))
+      expect(opts.indexOf('ServerAliveInterval=90')).toBeLessThan(opts.indexOf('ServerAliveInterval=30'))
+      expect(opts.indexOf('ServerAliveCountMax=10')).toBeLessThan(opts.indexOf('ServerAliveCountMax=6'))
+    })
+  })
+
+  test('omits ConnectTimeout and ServerAlive CLI flags when env overrides are set to 0', () => {
+    withSshEnv(
+      {
+        AGENTBOARD_REMOTE_SSH_CONNECT_TIMEOUT: '0',
+        AGENTBOARD_REMOTE_SSH_KEEPALIVE_INTERVAL: '0',
+      },
+      () => {
+        const opts = remoteSshOptions('remote-host', [], 'control')
+        expect(opts.join(' ')).toContain('BatchMode=yes')
+        expect(opts.some(arg => arg.startsWith('ConnectTimeout='))).toBe(false)
+        expect(opts.some(arg => arg.startsWith('ServerAliveInterval='))).toBe(false)
+        expect(opts.some(arg => arg.startsWith('ServerAliveCountMax='))).toBe(false)
+      },
+    )
+  })
+
+  test('changes ControlPath namespace hash when connect timeout or keepalive env vars change', () => {
+    let defaultPath: string | undefined
+    let timeoutPath: string | undefined
+    let keepalivePath: string | undefined
+    withSshEnv({}, () => {
+      defaultPath = remoteSshOptions('remote-host', [], 'control').find(arg => arg.startsWith('ControlPath='))
+    })
+    withSshEnv({ AGENTBOARD_REMOTE_SSH_CONNECT_TIMEOUT: '25' }, () => {
+      timeoutPath = remoteSshOptions('remote-host', [], 'control').find(arg => arg.startsWith('ControlPath='))
+    })
+    withSshEnv({ AGENTBOARD_REMOTE_SSH_KEEPALIVE_INTERVAL: '45' }, () => {
+      keepalivePath = remoteSshOptions('remote-host', [], 'control').find(arg => arg.startsWith('ControlPath='))
+    })
+    if (process.getuid) {
+      expect(defaultPath).toBeDefined()
+      expect(timeoutPath).toBeDefined()
+      expect(keepalivePath).toBeDefined()
+      expect(timeoutPath).not.toBe(defaultPath)
+      expect(keepalivePath).not.toBe(defaultPath)
+      expect(timeoutPath).not.toBe(keepalivePath)
     }
   })
 

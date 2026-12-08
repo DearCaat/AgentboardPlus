@@ -1105,18 +1105,58 @@ for (const gesture of ['key', 'paste'] as const) {
 
 
 test('failed attachment shows unavailable input status instead of hiding it', () => {
+  const timers = new Map<number, { callback: () => void; delay: number }>()
+  let nextTimerId = 10
+  const prevSetTimeout = globalAny.window.setTimeout
+  const prevClearTimeout = globalAny.window.clearTimeout
+  globalAny.window.setTimeout = ((callback: () => void, delay = 0) => {
+    const id = nextTimerId++
+    timers.set(id, { callback, delay })
+    return id as unknown as ReturnType<typeof setTimeout>
+  }) as unknown as typeof setTimeout
+  globalAny.window.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    timers.delete(id as unknown as number)
+  }) as typeof clearTimeout
+
   let listener!: (message: ServerMessage) => void
+  const sent: Array<Record<string, unknown>> = []
   const nodes = createContainerMock()
   let renderer!: TestRenderer.ReactTestRenderer
-  act(() => { renderer = TestRenderer.create(<Terminal session={baseSession} sessions={[baseSession]}
-    connectionStatus="connected" sendMessage={() => true} subscribe={value => { listener = value; return () => {} }}
-    onClose={() => {}} onSelectSession={() => {}} onNewSession={() => {}} onKillSession={() => {}}
-    onRenameSession={() => {}} onResumeSession={() => {}} onOpenSettings={() => {}} />,
-    { createNodeMock: nodes.createNodeMock }) })
-  act(() => listener({ type: 'terminal-error', sessionId: baseSession.id,
-    code: 'ERR_TMUX_ATTACH_FAILED', message: 'Attachment failed', retryable: true }))
-  const status = renderer.root.findByProps({ 'data-testid': 'terminal-recovery-status' })
-  expect(status.props.children).toContain('Terminal unavailable')
-  expect(status.findByType('span').props.children).toContain('Input paused')
-  act(() => renderer.unmount())
+  try {
+    act(() => { renderer = TestRenderer.create(<Terminal session={baseSession} sessions={[baseSession]}
+      connectionStatus="connected" sendMessage={(msg) => { sent.push(msg as Record<string, unknown>); return true }} subscribe={value => { listener = value; return () => {} }}
+      onClose={() => {}} onSelectSession={() => {}} onNewSession={() => {}} onKillSession={() => {}}
+      onRenameSession={() => {}} onResumeSession={() => {}} onOpenSettings={() => {}} />,
+      { createNodeMock: nodes.createNodeMock }) })
+    for (const [id, timer] of timers.entries()) {
+      if (timer.delay === 50) {
+        timers.delete(id)
+        act(() => { timer.callback() })
+      }
+    }
+    const attachCountBefore = sent.filter(m => m.type === 'terminal-attach').length
+    expect(attachCountBefore).toBe(1)
+
+    act(() => listener({ type: 'terminal-error', sessionId: baseSession.id,
+      code: 'ERR_TMUX_ATTACH_FAILED', message: 'Attachment failed', retryable: true }))
+    const status = renderer.root.findByProps({ 'data-testid': 'terminal-recovery-status' })
+    expect(status.props.children).toContain('Terminal unavailable')
+    expect(status.findByType('span').props.children).toContain('Input paused')
+
+    const reconnectButton = renderer.root.findByProps({ 'data-testid': 'terminal-reconnect-button' })
+    expect(reconnectButton.props.children).toBe('Reconnect')
+
+    act(() => { reconnectButton.props.onClick() })
+    for (const [id, timer] of timers.entries()) {
+      if (timer.delay === 50) {
+        timers.delete(id)
+        act(() => { timer.callback() })
+      }
+    }
+    expect(sent.filter(m => m.type === 'terminal-attach')).toHaveLength(attachCountBefore + 1)
+    act(() => renderer.unmount())
+  } finally {
+    globalAny.window.setTimeout = prevSetTimeout
+    globalAny.window.clearTimeout = prevClearTimeout
+  }
 })

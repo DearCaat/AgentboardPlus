@@ -16,6 +16,8 @@ import { TerminalProxyError, TerminalState } from './types'
 class SshTerminalProxy extends TerminalProxyBase {
   /** Maximum time (ms) to wait for SSH startup before aborting. */
   static STARTUP_TIMEOUT_MS = 30_000
+  /** Default budget (ms) to wait for the remote tmux client TTY after spawn(). */
+  static DEFAULT_TTY_DISCOVERY_TIMEOUT_MS = 15_000
 
   private process: ReturnType<typeof Bun.spawn> | null = null
   private decoder = new TextDecoder()
@@ -25,6 +27,7 @@ class SshTerminalProxy extends TerminalProxyBase {
   private clientTty: string | null = null
   private sshArgs: string[]
   private sshCommandTimeoutMs: number
+  private ttyDiscoveryTimeoutMs: number
   private startAttemptId = 0
   private pasteTargetResolution: Promise<void> = Promise.resolve()
 
@@ -33,6 +36,9 @@ class SshTerminalProxy extends TerminalProxyBase {
     const host = this.options.host ?? ''
     const controlSshOptions = this.options.controlSshOptions ?? this.options.sshOptions ?? []
     this.sshCommandTimeoutMs = this.options.commandTimeoutMs ?? 10_000
+    this.ttyDiscoveryTimeoutMs =
+      this.options.ttyDiscoveryTimeoutMs ??
+      Math.max(SshTerminalProxy.DEFAULT_TTY_DISCOVERY_TIMEOUT_MS, this.sshCommandTimeoutMs)
     this.sshArgs = ['ssh', ...controlSshOptions, host]
   }
 
@@ -412,9 +418,13 @@ class SshTerminalProxy extends TerminalProxyBase {
     }
 
     this.process = proc
+    let startupExitCode: number | null = null
 
     proc.exited.then((exitCode) => {
       if (this.process !== proc) return
+      if (this.state === TerminalState.ATTACHING) {
+        startupExitCode = exitCode
+      }
       this.process = null
       this.startAttemptId += 1
       this.state = TerminalState.DEAD
@@ -431,6 +441,13 @@ class SshTerminalProxy extends TerminalProxyBase {
       const tty = await this.discoverClientTty(attemptId)
       if (tty === null || !this.isStartAttemptCurrent(attemptId)) {
         await this.dispose()
+        if (startupExitCode !== null) {
+          throw new TerminalProxyError(
+            'ERR_TMUX_ATTACH_FAILED',
+            `SSH attach process exited during startup (exitCode=${startupExitCode})`,
+            true
+          )
+        }
         return
       }
       this.clientTty = tty
@@ -491,6 +508,7 @@ class SshTerminalProxy extends TerminalProxyBase {
         await this.runTmuxAsync(['switch-client', '-c', this.clientTty, '-t', target])
       }
       if (!this.isStartAttemptCurrent(attemptId)) return false
+      this.decoder = new TextDecoder()
       if (onReady) {
         try {
           onReady()
@@ -502,8 +520,23 @@ class SshTerminalProxy extends TerminalProxyBase {
       this.setCurrentWindow(target)
       try {
         await this.runTmuxAsync(['refresh-client', '-t', this.clientTty])
-      } catch {
-        // Ignore refresh failures
+      } catch (refreshError) {
+        logger.warn('ssh_refresh_client_failed', {
+          sessionName: this.options.sessionName,
+          clientTty: this.clientTty,
+          error: refreshError instanceof Error ? refreshError.message : String(refreshError),
+        })
+        if (this.isStartAttemptCurrent(attemptId) && this.clientTty) {
+          try {
+            await this.runTmuxAsync(['refresh-client', '-t', this.clientTty])
+          } catch (retryError) {
+            logger.warn('ssh_refresh_client_retry_failed', {
+              sessionName: this.options.sessionName,
+              clientTty: this.clientTty,
+              error: retryError instanceof Error ? retryError.message : String(retryError),
+            })
+          }
+        }
       }
       if (!this.isStartAttemptCurrent(attemptId)) return false
       const durationMs = this.now() - startedAt
@@ -544,7 +577,7 @@ class SshTerminalProxy extends TerminalProxyBase {
   private async discoverClientTty(attemptId: number): Promise<string | null> {
     const start = this.now()
     let delay = 50
-    const maxWaitMs = 4000
+    const maxWaitMs = this.ttyDiscoveryTimeoutMs
 
     while (this.now() - start <= maxWaitMs) {
       if (!this.isStartAttemptCurrent(attemptId)) {

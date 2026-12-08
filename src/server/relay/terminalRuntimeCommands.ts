@@ -40,11 +40,20 @@ function copyModeEndpoint(peer: TerminalPeer, session: TerminalSession) {
 export async function checkTerminalCopyMode(peer: TerminalPeer, session: TerminalSession, isCurrent: () => boolean = () => true): Promise<void> {
   const sequence = peer.data.terminalAttachSeq
   const { target, tty } = copyModeEndpoint(peer, session)
-  const status = await peer.data.copyModeQuery.read(async () => {
+  const runQuery = async () => {
     const result = await runTerminalTmux(copyModeCommand(target, tty), session.remote ? session.host : undefined)
     return result.exitCode === 0 ? result.stdout : ''
-  }, () => peer.readyState === 1 && sequence === peer.data.terminalAttachSeq && isCurrent())
-  if (status) sendTerminal(peer, { type: 'tmux-copy-mode-status', sessionId: session.id, ...status })
+  }
+  const stillCurrent = () => peer.readyState === 1 && sequence === peer.data.terminalAttachSeq && isCurrent()
+  const publish = (status: { inCopyMode: boolean; altScreen: boolean; appMouse: boolean; wheelBounds?: { firstCol: number; firstRow: number; lastCol: number; lastRow: number } | null }) => {
+    sendTerminal(peer, { type: 'tmux-copy-mode-status', sessionId: session.id, ...status })
+  }
+  if (session.remote) {
+    await peer.data.copyModeQuery.readSingleFlight(runQuery, stillCurrent, publish)
+    return
+  }
+  const status = await peer.data.copyModeQuery.read(runQuery, stillCurrent)
+  if (status) publish(status)
 }
 
 export async function cancelTerminalCopyMode(peer: TerminalPeer, session: TerminalSession): Promise<void> {

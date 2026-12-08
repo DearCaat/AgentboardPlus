@@ -395,6 +395,7 @@ export class TerminalRuntime {
     }
     const switched = await proxy.switchTo(identity.target, () => {
       if (!ownsTerminal()) return
+      remote.screen.terminal.reset()
       if (history) remote.screen.terminal.write(history)
       remote.screen.acceptsOutput = true
     })
@@ -499,7 +500,7 @@ export class TerminalRuntime {
       this.peerRemote.set(peer, remote)
       remote.subscribers.add(peer)
       remote.idleSince = null
-      this.bind(peer, remote.identity, remote.identity.target, remote.screen.serializer.serialize())
+      this.bind(peer, remote.identity, remote.identity.target, remote.screen.serializer.serialize({ scrollback: 0 }))
       this.ready(peer, session, started, reused)
     })
   }

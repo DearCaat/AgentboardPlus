@@ -558,3 +558,45 @@ test('idle remote SSH terminals expire only after remoteIdleTtlMs with zero subs
     config.remoteAllowAttach = allowed
   }
 })
+
+test('remote attach serializes only the visible viewport without accumulated scrollback history', async () => {
+  const allowed = config.remoteAllowAttach
+  config.remoteAllowAttach = true
+  const proxies: Proxy[] = []
+  const sessions = new Map<string, Session>([
+    ['R1', { id: 'R1', name: 'R1', tmuxWindow: 'board:@1', projectPath: '/tmp', status: 'unknown', lastActivity: '', createdAt: '', source: 'external', remote: true, host: 'remote-host' }],
+  ])
+  const peer1Messages: Array<Record<string, unknown>> = []
+  const peer2Messages: Array<Record<string, unknown>> = []
+  const peer1: TerminalPeer = { data: createTerminalPeerData('p1'), readyState: 1, send: raw => peer1Messages.push(JSON.parse(raw)) }
+  const peer2: TerminalPeer = { data: createTerminalPeerData('p2'), readyState: 1, send: raw => peer2Messages.push(JSON.parse(raw)) }
+  const runtime = new TerminalRuntime({
+    getSession: id => sessions.get(id),
+    createProxy: options => { const p = new Proxy(options); proxies.push(p); return p },
+    capture: async () => null,
+    clipboard: { start() {}, stop() {}, arm() {} },
+  })
+  try {
+    runtime.handle(peer1, { type: 'terminal-attach', sessionId: 'R1', attachId: 1, cols: 80, rows: 5 })
+    await until(() => peer1.data.inputReady)
+
+    const lines = Array.from({ length: 12 }, (_, i) => `scroll-line-${i + 1}\r\n`).join('')
+    proxies[0].options.onData(lines)
+
+    runtime.handle(peer2, { type: 'terminal-attach', sessionId: 'R1', attachId: 2, cols: 80, rows: 5 })
+    await until(() => peer2.data.inputReady)
+
+    const snapshot = peer2Messages
+      .filter(m => m.type === 'terminal-output')
+      .map(m => String(m.data))
+      .join('')
+    expect(snapshot).toContain('scroll-line-12')
+    expect(snapshot).not.toContain('scroll-line-1\r\n')
+    expect(snapshot).not.toContain('scroll-line-2\r\n')
+  } finally {
+    await runtime.dispose(peer1)
+    await runtime.dispose(peer2)
+    await runtime.shutdown()
+    config.remoteAllowAttach = allowed
+  }
+})

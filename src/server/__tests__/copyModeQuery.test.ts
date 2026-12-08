@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { copyModeCommand, CopyModeQuery, resolveLocalCopyModeTarget } from '../copyModeQuery'
+import { copyModeCommand, CopyModeQuery, resolveLocalCopyModeTarget, type CopyModeResult } from '../copyModeQuery'
 
 function deferred() {
   let resolve!: (value: string) => void
@@ -87,4 +87,60 @@ test('preserves explicit pane targets, ungrouped targets and unavailable groups'
     expect(resolveLocalCopyModeTarget(target, terminal)).toBe(target)
   }
   expect(resolveLocalCopyModeTarget('agentboard-ws-lease:@42', null)).toBe('agentboard-ws-lease:@42')
+})
+
+test('readSingleFlight allows at most 1 in-flight query and coalesces overlapping calls into 1 trailing re-query', async () => {
+  const query = new CopyModeQuery()
+  const first = deferred()
+  const second = deferred()
+  let invocations = 0
+  const results: Array<{ call: number; result: CopyModeResult }> = []
+
+  const p1 = query.readSingleFlight(() => { invocations++; return first.promise }, current, r => results.push({ call: 1, result: r }))
+  const p2 = query.readSingleFlight(() => { invocations++; return Promise.resolve('1,1,1') }, current, r => results.push({ call: 2, result: r }))
+  const p3 = query.readSingleFlight(() => { invocations++; return Promise.resolve('0,0,1') }, current, r => results.push({ call: 3, result: r }))
+  const p4 = query.readSingleFlight(() => { invocations++; return second.promise }, current, r => results.push({ call: 4, result: r }))
+
+  await Promise.all([p2, p3, p4])
+  expect(invocations).toBe(1)
+
+  first.resolve('1,0,0')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(invocations).toBe(2)
+  expect(results).toEqual([
+    { call: 1, result: { inCopyMode: true, altScreen: false, appMouse: false } },
+  ])
+
+  second.resolve('0,1,0')
+  await p1
+  expect(invocations).toBe(2)
+  expect(results).toEqual([
+    { call: 1, result: { inCopyMode: true, altScreen: false, appMouse: false } },
+    { call: 4, result: { inCopyMode: false, altScreen: true, appMouse: false } },
+  ])
+})
+
+test('readSingleFlight discards stale results and skips expired pending tasks when isCurrent becomes false', async () => {
+  const query = new CopyModeQuery()
+  const first = deferred()
+  let firstValid = true
+  let pendingValid = true
+  let pendingInvoked = false
+  const results: CopyModeResult[] = []
+
+  const p1 = query.readSingleFlight(() => first.promise, () => firstValid, r => results.push(r))
+  const p2 = query.readSingleFlight(
+    () => { pendingInvoked = true; return Promise.resolve('1,0,0') },
+    () => pendingValid,
+    r => results.push(r),
+  )
+  await p2
+
+  firstValid = false
+  pendingValid = false
+  first.resolve('1,1,1')
+  await p1
+
+  expect(results).toEqual([])
+  expect(pendingInvoked).toBe(false)
 })

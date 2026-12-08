@@ -80,6 +80,10 @@ export function sanitizeLink(text: string): string {
 const getIsMac = () => typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.platform)
 
 /** Empty bracket paste sequence — signals a paste event without text content. */
+const LOCAL_COPY_MODE_POLL_MS = 750
+const REMOTE_COPY_MODE_POLL_MS = 3000
+const AUTO_RECONNECT_DELAYS_MS = [2000, 4000, 8000] as const
+
 const BRACKET_PASTE_EMPTY = '\x1b[200~\x1b[201~'
 const CTRL_V = '\x16'
 const ENABLE_MOUSE_TRACKING = '\x1b[?1000h\x1b[?1002h\x1b[?1006h'
@@ -326,6 +330,7 @@ interface TerminalParserOperation {
 interface UseTerminalOptions {
   sessionId: string | null
   tmuxTarget: string | null
+  isRemote?: boolean
   agentType?: AgentType
   agentSessionId?: string | null
   allowAttach?: boolean
@@ -351,6 +356,7 @@ interface UseTerminalOptions {
 export function useTerminal({
   sessionId,
   tmuxTarget,
+  isRemote = false,
   agentType,
   agentSessionId,
   allowAttach = true,
@@ -441,6 +447,26 @@ export function useTerminal({
     setPendingClipboardOffer(null)
   }, [])
   const copyModePollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const [terminalError, setTerminalError] = useState<{ code: string; message: string; retryable: boolean } | null>(null)
+  const [attachRetryNonce, setAttachRetryNonce] = useState(0)
+  const autoRetryCountRef = useRef(0)
+  const autoRetryTimerRef = useRef<number | null>(null)
+  const connectionStatusRef = useRef(connectionStatus)
+  connectionStatusRef.current = connectionStatus
+
+  const clearAutoRetryTimer = useCallback(() => {
+    if (autoRetryTimerRef.current !== null) {
+      window.clearTimeout(autoRetryTimerRef.current)
+      autoRetryTimerRef.current = null
+    }
+  }, [])
+
+  const retryAttach = useCallback(() => {
+    clearAutoRetryTimer()
+    attachedConnectionEpochRef.current = -1
+    setTerminalError(null)
+    setAttachRetryNonce((n) => n + 1)
+  }, [clearAutoRetryTimer])
 
   // Track the currently attached session to prevent race conditions
   const attachedSessionRef = useRef<string | null>(null)
@@ -1561,6 +1587,9 @@ export function useTerminal({
         focusAfterAttachSessionRef.current = null
         setTmuxCopyMode(false)
       }
+      clearAutoRetryTimer()
+      autoRetryCountRef.current = 0
+      setTerminalError(null)
       writeTerminal('', true)
       needsResetRef.current = false
       setIsSwitching(false)
@@ -1571,6 +1600,9 @@ export function useTerminal({
     // cleared on disconnect, so input is ignored until a fresh terminal-attach.
     if (connectionStatus !== 'connected') {
       readySessionRef.current = null
+      clearAutoRetryTimer()
+      autoRetryCountRef.current = 0
+      setTerminalError(null)
       if (attachDebounceRef.current !== null) {
         window.clearTimeout(attachDebounceRef.current)
         attachDebounceRef.current = null
@@ -1593,6 +1625,9 @@ export function useTerminal({
     // Detach from previous session first
     if (prevAttached && prevAttached !== sessionId) {
       readySessionRef.current = null
+      clearAutoRetryTimer()
+      autoRetryCountRef.current = 0
+      setTerminalError(null)
       // Capture terminal snapshot before detach for instant restore on switch-back
       try {
         const serialized = serializeAddonRef.current?.serialize()
@@ -1621,6 +1656,7 @@ export function useTerminal({
     const needsReattachForConnection = connectionEpoch !== attachedEpoch
 
     if (sessionId && (sessionId !== prevAttached || tmuxTarget !== prevTarget || needsReattachForConnection)) {
+      setTerminalError(null)
       clientLog('terminal_attach', {
         sessionId,
         tmuxTarget,
@@ -1761,7 +1797,7 @@ export function useTerminal({
         attachDebounceRef.current = null
       }
     }
-  }, [sessionId, tmuxTarget, allowAttach, connectionStatus, connectionEpoch, checkScrollPosition, setTmuxCopyMode, writeTerminal])
+  }, [sessionId, tmuxTarget, allowAttach, connectionStatus, connectionEpoch, attachRetryNonce, checkScrollPosition, setTmuxCopyMode, writeTerminal, clearAutoRetryTimer])
 
   useEffect(() => {
     if (copyModePollIntervalRef.current !== null) {
@@ -1771,10 +1807,12 @@ export function useTerminal({
 
     if (!sessionId || !allowAttach || connectionStatus !== 'connected') return
 
+    const pollMs = isRemote ? REMOTE_COPY_MODE_POLL_MS : LOCAL_COPY_MODE_POLL_MS
     copyModePollIntervalRef.current = globalThis.setInterval(() => {
       if (attachedSessionRef.current !== sessionId) return
+      if (isRemote && readySessionRef.current !== sessionId) return
       sendMessageRef.current({ type: 'tmux-check-copy-mode', sessionId })
-    }, 750)
+    }, pollMs)
 
     return () => {
       if (copyModePollIntervalRef.current !== null) {
@@ -1782,7 +1820,7 @@ export function useTerminal({
         copyModePollIntervalRef.current = null
       }
     }
-  }, [sessionId, allowAttach, connectionStatus])
+  }, [sessionId, allowAttach, connectionStatus, isRemote])
 
   // Subscribe to terminal output with idle-based buffering
   // Batches chunks until the stream goes idle to avoid splitting escape sequences
@@ -1925,6 +1963,9 @@ export function useTerminal({
         writeTerminal('', reset, () => {
           if (attachedSessionRef.current !== readySession) return
           readySessionRef.current = readySession
+          clearAutoRetryTimer()
+          autoRetryCountRef.current = 0
+          setTerminalError(null)
           setIsSwitching(false)
 
           const readySwitchStart = switchStartRef.current
@@ -1966,6 +2007,25 @@ export function useTerminal({
         outputBufferRef.current = []
         needsResetRef.current = false
         setIsSwitching(false)
+        setTerminalError({
+          code: message.code,
+          message: message.message,
+          retryable: message.retryable,
+        })
+        if (message.retryable && connectionStatusRef.current === 'connected') {
+          const attempt = autoRetryCountRef.current
+          if (attempt < AUTO_RECONNECT_DELAYS_MS.length) {
+            autoRetryCountRef.current = attempt + 1
+            clearAutoRetryTimer()
+            const targetSession = attachedSession
+            autoRetryTimerRef.current = window.setTimeout(() => {
+              autoRetryTimerRef.current = null
+              if (attachedSessionRef.current === targetSession && connectionStatusRef.current === 'connected') {
+                retryAttach()
+              }
+            }, AUTO_RECONNECT_DELAYS_MS[attempt])
+          }
+        }
       }
 
       if (
@@ -2177,6 +2237,7 @@ export function useTerminal({
       window.removeEventListener('pageshow', handlePageShow)
       window.removeEventListener('focus', handleFocus)
       cancelIosRepaint()
+      clearAutoRetryTimer()
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -2201,6 +2262,8 @@ export function useTerminal({
     sendWheelScroll,
     isSwitching,
     isInputReady,
+    terminalError,
+    retryAttach,
     pendingClipboardOffer,
     copyPendingClipboardOffer,
     dismissPendingClipboardOffer,

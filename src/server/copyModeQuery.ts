@@ -36,10 +36,25 @@ function visibleWheelBounds(fields: string[]) {
   return { firstCol, firstRow, lastCol, lastRow }
 }
 
+export interface CopyModeResult {
+  inCopyMode: boolean
+  altScreen: boolean
+  appMouse: boolean
+  wheelBounds?: { firstCol: number; firstRow: number; lastCol: number; lastRow: number } | null
+}
+
+interface PendingCopyModeTask {
+  query: () => Promise<string>
+  isCurrent: () => boolean
+  onResult: (result: CopyModeResult) => void
+}
+
 /** Order asynchronous pane-mode reads without starving slower polling cycles. */
 export class CopyModeQuery {
   private next = 0
   private published = 0
+  private inFlight = false
+  private pending: PendingCopyModeTask | null = null
 
   async read(query: () => Promise<string>, isCurrent: () => boolean) {
     const sequence = ++this.next
@@ -60,6 +75,44 @@ export class CopyModeQuery {
       altScreen: alternate === '1',
       appMouse: mouse === '1',
       ...(wheelBounds !== undefined && { wheelBounds }),
+    }
+  }
+
+  /**
+   * Ensure at most one query runs in-flight at a time (critical for high-RTT
+   * SSH control channels so overlapping polls cannot saturate MaxSessions).
+   * Calls arriving while a query is in flight coalesce into at most one
+   * trailing re-query once the current request settles.
+   */
+  async readSingleFlight(
+    query: () => Promise<string>,
+    isCurrent: () => boolean,
+    onResult: (result: CopyModeResult) => void,
+  ): Promise<void> {
+    if (this.inFlight) {
+      this.pending = { query, isCurrent, onResult }
+      return
+    }
+    this.inFlight = true
+    let currentTask: PendingCopyModeTask | null = { query, isCurrent, onResult }
+    try {
+      while (currentTask) {
+        const task = currentTask
+        currentTask = null
+        if (task.isCurrent()) {
+          const result = await this.read(task.query, task.isCurrent)
+          if (result && task.isCurrent()) {
+            task.onResult(result)
+          }
+        }
+        if (this.pending) {
+          currentTask = this.pending
+          this.pending = null
+        }
+      }
+    } finally {
+      this.inFlight = false
+      this.pending = null
     }
   }
 }

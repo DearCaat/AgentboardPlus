@@ -4051,7 +4051,7 @@ async function handleCheckCopyMode(sessionId: string, ws: ServerWebSocket<WSData
   const terminal = ws.data.currentSessionId === sessionId ? ws.data.terminal : null
   const target = resolveLocalCopyModeTarget(attachedTarget, terminal)
   const tty = terminal?.getMode() === 'pty' ? terminal.getClientTty() : null
-  const status = await ws.data.copyModeQuery.read(async () => {
+  const runQuery = async () => {
     const args = copyModeCommand(target, tty)
     if (session.remote && session.host) {
       const result = await runRemoteTmux(session.host, args)
@@ -4059,7 +4059,15 @@ async function handleCheckCopyMode(sessionId: string, ws: ServerWebSocket<WSData
     }
     const result = await timedSpawnAsync(['tmux', ...withTmuxUtf8Flag(args)], { timeout: 5000 })
     return result.exitCode === 0 ? result.stdout : ''
-  }, () => ws.readyState === 1 && isTerminalAttachCurrent(ws, attachSeq))
+  }
+  const stillCurrent = () => ws.readyState === 1 && isTerminalAttachCurrent(ws, attachSeq)
+  if (session.remote && session.host) {
+    await ws.data.copyModeQuery.readSingleFlight(runQuery, stillCurrent, (status) => {
+      send(ws, { type: 'tmux-copy-mode-status', sessionId, ...status })
+    })
+    return
+  }
+  const status = await ws.data.copyModeQuery.read(runQuery, stillCurrent)
   if (status) send(ws, { type: 'tmux-copy-mode-status', sessionId, ...status })
 }
 

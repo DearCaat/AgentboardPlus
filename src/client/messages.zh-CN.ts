@@ -139,6 +139,7 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Connecting": "正在连接",
   "Connecting…": "正在连接…",
   "Disconnected": "已断开",
+  "Reconnect": "重新连接",
   "Reconnecting": "正在重连",
   "Reconnecting…": "正在重连…",
   "Connection: {status}": "连接状态：{status}",

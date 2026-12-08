@@ -74,6 +74,7 @@ interface TerminalProxyOptions {
   isolateRemoteWindow?: boolean
   commandTimeoutMs?: number
   mutationTimeoutMs?: number
+  ttyDiscoveryTimeoutMs?: number
 }
 
 interface ITerminalProxy {

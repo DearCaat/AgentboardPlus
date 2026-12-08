@@ -418,11 +418,20 @@ describe('SshTerminalProxy', () => {
       const proxy = new SshTerminalProxy({ connectionId: 'startup-end', sessionName: 'bootstrap', baseSession: '', host: 'host', onData: () => {}, spawn: harness.spawn })
       const starting = proxy.start()
       await flushAsync()
-      if (end === 'dispose') await proxy.dispose()
-      else harness.resolveExit()
-      await flushAsync()
-      release()
-      await starting
+      if (end === 'dispose') {
+        await proxy.dispose()
+        await flushAsync()
+        release()
+        await starting
+      } else {
+        harness.resolveExit()
+        await flushAsync()
+        release()
+        await expect(starting).rejects.toMatchObject({
+          code: 'ERR_TMUX_ATTACH_FAILED',
+          retryable: true,
+        })
+      }
       expect(proxy.isReady()).toBe(false)
       expect(proxy.getClientTty()).toBeNull()
       await proxy.dispose()
@@ -836,6 +845,185 @@ describe('SshTerminalProxy sync terminal feature', () => {
       expect(call.args).toContain('ControlPath=/tmp/ctl-sock')
       expect(call.args).not.toContain('ControlPath=/tmp/pty-sock')
     }
+    await proxy.dispose()
+  })
+})
+
+describe('SshTerminalProxy high-latency resilience', () => {
+  test('discoverClientTty uses 15_000ms default budget, respects larger commandTimeoutMs, and honors ttyDiscoveryTimeoutMs', async () => {
+    // 1. Default budget (15_000ms): succeeds when TTY appears at 14_000ms
+    {
+      let clock = 0
+      let listClientsCalls = 0
+      const harness = createSshHarness({
+        spawnPipeOverride: (args) => {
+          const cmd = args.at(-1) ?? ''
+          if (cmd.includes('list-clients')) {
+            listClientsCalls += 1
+            return listClientsCalls >= 2
+              ? { exitCode: 0, stdout: '/dev/pts/42\n', stderr: '' }
+              : { exitCode: 0, stdout: '', stderr: '' }
+          }
+          return { exitCode: 0, stdout: '3.4\n', stderr: '' }
+        },
+      })
+      const proxy = new SshTerminalProxy({
+        connectionId: 'conn-default-tty-budget',
+        sessionName: 'test-default-tty-budget',
+        baseSession: '',
+        host: 'remote-host',
+        onData: () => {},
+        spawn: harness.spawn,
+        now: () => clock,
+        wait: async () => { clock += 14_000 },
+      })
+      await proxy.start()
+      expect(proxy.getClientTty()).toBe('/dev/pts/42')
+      await proxy.dispose()
+    }
+
+    // 2. Default budget (15_000ms): times out once elapsed exceeds 15_000ms
+    {
+      let clock = 0
+      const harness = createSshHarness({ ttyAvailable: false })
+      const proxy = new SshTerminalProxy({
+        connectionId: 'conn-default-tty-timeout',
+        sessionName: 'test-default-tty-timeout',
+        baseSession: '',
+        host: 'remote-host',
+        onData: () => {},
+        spawn: harness.spawn,
+        now: () => clock,
+        wait: async () => { clock += 15_001 },
+      })
+      await expect(proxy.start()).rejects.toMatchObject({
+        code: 'ERR_TTY_DISCOVERY_TIMEOUT',
+        retryable: true,
+      })
+    }
+
+    // 3. Inherits commandTimeoutMs when commandTimeoutMs > 15_000ms
+    {
+      let clock = 0
+      let listClientsCalls = 0
+      const harness = createSshHarness({
+        spawnPipeOverride: (args) => {
+          const cmd = args.at(-1) ?? ''
+          if (cmd.includes('list-clients')) {
+            listClientsCalls += 1
+            return listClientsCalls >= 2
+              ? { exitCode: 0, stdout: '/dev/pts/42\n', stderr: '' }
+              : { exitCode: 0, stdout: '', stderr: '' }
+          }
+          return { exitCode: 0, stdout: '3.4\n', stderr: '' }
+        },
+      })
+      const proxy = new SshTerminalProxy({
+        connectionId: 'conn-cmd-tty-budget',
+        sessionName: 'test-cmd-tty-budget',
+        baseSession: '',
+        host: 'remote-host',
+        commandTimeoutMs: 22_000,
+        onData: () => {},
+        spawn: harness.spawn,
+        now: () => clock,
+        wait: async () => { clock += 18_000 },
+      })
+      await proxy.start()
+      expect(proxy.getClientTty()).toBe('/dev/pts/42')
+      await proxy.dispose()
+    }
+
+    // 4. Explicit ttyDiscoveryTimeoutMs overrides the derived budget
+    {
+      let clock = 0
+      const harness = createSshHarness({ ttyAvailable: false })
+      const proxy = new SshTerminalProxy({
+        connectionId: 'conn-explicit-tty-budget',
+        sessionName: 'test-explicit-tty-budget',
+        baseSession: '',
+        host: 'remote-host',
+        commandTimeoutMs: 22_000,
+        ttyDiscoveryTimeoutMs: 600,
+        onData: () => {},
+        spawn: harness.spawn,
+        now: () => clock,
+        wait: async () => { clock += 700 },
+      })
+      await expect(proxy.start()).rejects.toMatchObject({
+        code: 'ERR_TTY_DISCOVERY_TIMEOUT',
+        retryable: true,
+      })
+    }
+  })
+
+  test('start throws ERR_TMUX_ATTACH_FAILED when ssh -tt exits early during startup', async () => {
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const harness = createSshHarness({
+      spawnPipeOverride: (args) => {
+        const cmd = args.at(-1) ?? ''
+        if (cmd.includes('list-clients')) {
+          return { exitCode: 0, stdout: '', stderr: '', wait: gate }
+        }
+        return { exitCode: 0, stdout: '3.4\n', stderr: '' }
+      },
+    })
+    const proxy = new SshTerminalProxy({
+      connectionId: 'conn-early-exit',
+      sessionName: 'test-early-exit',
+      baseSession: '',
+      host: 'remote-host',
+      onData: () => {},
+      spawn: harness.spawn,
+    })
+
+    const starting = proxy.start()
+    await flushAsync()
+    harness.resolveExit(255)
+    await flushAsync()
+    release()
+
+    await expect(starting).rejects.toMatchObject({
+      code: 'ERR_TMUX_ATTACH_FAILED',
+      retryable: true,
+      message: expect.stringContaining('exitCode=255'),
+    })
+    expect(proxy.isReady()).toBe(false)
+  })
+
+  test('doSwitch retries refresh-client once when the first refresh-client fails', async () => {
+    let refreshCalls = 0
+    const harness = createSshHarness({
+      spawnPipeOverride: (args) => {
+        const cmd = args.at(-1) ?? ''
+        if (cmd.includes('list-clients')) {
+          return { exitCode: 0, stdout: '/dev/pts/42\n', stderr: '' }
+        }
+        if (cmd.includes('refresh-client')) {
+          refreshCalls += 1
+          if (refreshCalls === 1) {
+            return { exitCode: 1, stdout: '', stderr: 'transient mux failure' }
+          }
+          return { exitCode: 0, stdout: '', stderr: '' }
+        }
+        return { exitCode: 0, stdout: '3.4\n', stderr: '' }
+      },
+    })
+    const proxy = new SshTerminalProxy({
+      connectionId: 'conn-refresh-retry',
+      sessionName: 'test-refresh-retry',
+      baseSession: '',
+      host: 'remote-host',
+      onData: () => {},
+      spawn: harness.spawn,
+    })
+
+    await proxy.start()
+    const switched = await proxy.switchTo('board:@1')
+    expect(switched).toBe(true)
+    expect(refreshCalls).toBe(2)
+    expect(proxy.isReady()).toBe(true)
     await proxy.dispose()
   })
 })

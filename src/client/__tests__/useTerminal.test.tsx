@@ -375,6 +375,7 @@ function subscribeReadyTerminal(listener: (message: ServerMessage) => void) {
 function TerminalHarness(props: {
   sessionId: string | null
   tmuxTarget?: string | null
+  isRemote?: boolean
   agentType?: AgentType
   connectionStatus?: ConnectionStatus
   connectionEpoch?: number
@@ -2618,6 +2619,69 @@ describe('useTerminal', () => {
     expect(intervals.size).toBe(0)
     globalThis.setInterval = originalSetInterval
     globalThis.clearInterval = originalClearInterval
+  })
+
+  test('uses 3000ms copy-mode polling for remote sessions and skips polling until terminal-ready', async () => {
+    const intervals = new Map<number, { callback: () => void; ms: number }>()
+    let nextIntervalId = 1
+    const originalSetInterval = globalThis.setInterval
+    const originalClearInterval = globalThis.clearInterval
+    globalThis.setInterval = ((callback: () => void, ms?: number) => {
+      const id = nextIntervalId++
+      intervals.set(id, { callback, ms: Number(ms ?? 0) })
+      return id as unknown as ReturnType<typeof setInterval>
+    }) as typeof setInterval
+    globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
+      intervals.delete(id as unknown as number)
+    }) as typeof clearInterval
+
+    const sendCalls: Array<Record<string, unknown>> = []
+    const listeners: Array<(message: ServerMessage) => void> = []
+    const { container } = createContainerMock()
+    let renderer!: TestRenderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <TerminalHarness
+            sessionId="remote-1"
+            tmuxTarget="board:@1"
+            isRemote
+            sendMessage={(message) => { sendCalls.push(message) }}
+            subscribe={(listener) => { listeners.push(listener); return () => {} }}
+            theme={{ background: '#000' }}
+            fontSize={12}
+          />,
+          { createNodeMock: () => container },
+        )
+        await Promise.resolve()
+      })
+
+      expect(intervals.get(1)?.ms).toBe(3000)
+
+      // Before terminal-ready, polling ticks are skipped for remote sessions
+      sendCalls.length = 0
+      act(() => {
+        intervals.get(1)?.callback()
+      })
+      expect(sendCalls).toEqual([])
+
+      // After terminal-ready, polling ticks send tmux-check-copy-mode
+      act(() => {
+        listeners[0]?.({ type: 'terminal-ready', sessionId: 'remote-1' })
+      })
+      sendCalls.length = 0
+      act(() => {
+        intervals.get(1)?.callback()
+      })
+      expect(sendCalls).toEqual([{
+        type: 'tmux-check-copy-mode',
+        sessionId: 'remote-1',
+      }])
+    } finally {
+      act(() => { renderer.unmount() })
+      globalThis.setInterval = originalSetInterval
+      globalThis.clearInterval = originalClearInterval
+    }
   })
 
   test('iOS appMouse=true tap emits SGR mouse press and release at tapped cell', async () => {
@@ -5572,6 +5636,52 @@ describe('terminal parser readiness', () => {
     h.input('after-error')
     expect(h.sent.some(m => m.type === 'terminal-input')).toBe(false)
     h.close()
+  })
+
+  test('retryable terminal-error triggers bounded auto-reconnect while connected', async () => {
+    const originalSetTimeout = globalAny.window.setTimeout
+    const originalClearTimeout = globalAny.window.clearTimeout
+    const pendingTimers = new Map<number, { callback: () => void; delay: number }>()
+    let nextTimerId = 100
+    globalAny.window.setTimeout = ((callback: () => void, delay = 0) => {
+      if (delay >= 1000) {
+        const id = nextTimerId++
+        pendingTimers.set(id, { callback, delay })
+        return id as unknown as ReturnType<typeof setTimeout>
+      }
+      callback()
+      return 1 as unknown as ReturnType<typeof setTimeout>
+    }) as typeof setTimeout
+    globalAny.window.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+      pendingTimers.delete(id as unknown as number)
+    }) as typeof clearTimeout
+
+    const h = await mount()
+    try {
+      const attachCount = () => h.sent.filter(m => m.type === 'terminal-attach').length
+      expect(attachCount()).toBe(1)
+
+      const expectedDelays = [2000, 4000, 8000]
+      for (const [index, delay] of expectedDelays.entries()) {
+        h.message({ type: 'terminal-error', sessionId: 'A', code: 'ERR_TMUX_ATTACH_FAILED', message: 'drop', retryable: true })
+        const entries = [...pendingTimers.entries()]
+        expect(entries).toHaveLength(1)
+        expect(entries[0][1].delay).toBe(delay)
+        const [timerId, timer] = entries[0]
+        pendingTimers.delete(timerId)
+        await act(async () => { timer.callback() })
+        expect(attachCount()).toBe(index + 2)
+      }
+
+      // 4th retryable error exceeds the 3-attempt bound and schedules no timer
+      h.message({ type: 'terminal-error', sessionId: 'A', code: 'ERR_TMUX_ATTACH_FAILED', message: 'drop', retryable: true })
+      expect(pendingTimers.size).toBe(0)
+      expect(attachCount()).toBe(4)
+    } finally {
+      h.close()
+      globalAny.window.setTimeout = originalSetTimeout
+      globalAny.window.clearTimeout = originalClearTimeout
+    }
   })
 
 })

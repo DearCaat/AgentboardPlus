@@ -248,12 +248,15 @@ export default function Terminal({
     sendWheelScroll,
     isSwitching,
     isInputReady,
+    terminalError,
+    retryAttach,
     pendingClipboardOffer,
     copyPendingClipboardOffer,
     dismissPendingClipboardOffer,
   } = useTerminal({
     sessionId: session?.id ?? null,
     tmuxTarget: session?.tmuxWindow ?? null,
+    isRemote: Boolean(session?.remote),
     agentType: session?.agentType,
     agentSessionId: session?.agentSessionId,
     onPasteFiles: (input) => pasteFilesRef.current(input),
@@ -1479,7 +1482,7 @@ export default function Terminal({
             focus cannot scroll the board sideways to the old cursor position. */}
         <div
           ref={containerRef}
-          className={`absolute inset-0 overflow-clip ${showSessionPeek ? 'left-[8px] md:left-0' : ''}`}
+          className={`absolute inset-0 overflow-clip transition-opacity ${showSessionPeek ? 'left-[8px] md:left-0' : ''} ${session && !isReadOnly && !isInputReady && !isSwitching && terminalError ? 'opacity-50' : ''}`}
           style={{ backgroundColor: terminalTheme.background }}
         />
         {session && snapshot.state.status !== 'closed' && (
@@ -1498,6 +1501,16 @@ export default function Terminal({
             {connectionStatus === 'connected' ? (isSwitching ? t('Restoring terminal') : t('Terminal unavailable')) :
               connectionStatus === 'disconnected' ? t('Disconnected') : t('Reconnecting')}
             <span className="text-white/70">{t('· Input paused')}</span>
+            {connectionStatus === 'connected' && !isSwitching && terminalError && (
+              <button
+                type="button"
+                data-testid="terminal-reconnect-button"
+                onClick={retryAttach}
+                className="ml-1 rounded bg-white/15 px-2 py-0.5 font-medium text-white hover:bg-white/25 active:scale-95 transition-all"
+              >
+                {t('Reconnect')}
+              </button>
+            )}
           </div>
         )}
         {recoveryDraft.pending && session && !isReadOnly && (

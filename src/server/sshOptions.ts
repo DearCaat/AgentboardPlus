@@ -8,12 +8,27 @@ import { sanitizedTmuxEnv } from './tmuxEnv'
 
 export type SshChannelKind = 'control' | 'pty'
 
+const DEFAULT_SSH_CONNECT_TIMEOUT_S = 15
+const DEFAULT_SSH_KEEPALIVE_INTERVAL_S = 30
+const DEFAULT_SSH_KEEPALIVE_COUNT_MAX = 6
+
+function readNonNegativeIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]
+  if (raw === undefined || raw.trim() === '') return fallback
+  const value = Number(raw)
+  return Number.isInteger(value) && value >= 0 ? value : fallback
+}
+
 interface SshSocketNamespace {
   directory: string
   namespace: string
 }
 
-function resolveSshSocketNamespace(host: string, extra: string[]): SshSocketNamespace | null {
+function resolveSshSocketNamespace(
+  host: string,
+  extra: string[],
+  tuning: [number, number, number],
+): SshSocketNamespace | null {
   const uid = process.getuid?.()
   if (uid === undefined || process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX === '0') return null
 
@@ -48,9 +63,17 @@ function resolveSshSocketNamespace(host: string, extra: string[]): SshSocketName
     }
   })
   const namespace = createHash('sha256')
-    .update(JSON.stringify([config.dataDir, home, host, process.env.SSH_AUTH_SOCK, extra, configVersion]))
+    .update(JSON.stringify([config.dataDir, home, host, process.env.SSH_AUTH_SOCK, extra, tuning, configVersion]))
     .digest('hex').slice(0, 12)
   return { directory, namespace }
+}
+
+function sshOptionTuning(): [number, number, number] {
+  return [
+    readNonNegativeIntEnv('AGENTBOARD_REMOTE_SSH_CONNECT_TIMEOUT', DEFAULT_SSH_CONNECT_TIMEOUT_S),
+    readNonNegativeIntEnv('AGENTBOARD_REMOTE_SSH_KEEPALIVE_INTERVAL', DEFAULT_SSH_KEEPALIVE_INTERVAL_S),
+    readNonNegativeIntEnv('AGENTBOARD_REMOTE_SSH_KEEPALIVE_COUNT', DEFAULT_SSH_KEEPALIVE_COUNT_MAX),
+  ]
 }
 
 export function remoteSshOptions(
@@ -58,14 +81,27 @@ export function remoteSshOptions(
   extra = splitSshOptions(config.remoteSshOpts),
   channel: SshChannelKind = 'control',
 ): string[] {
+  const tuning = sshOptionTuning()
+  const [connectTimeout, keepaliveInterval, keepaliveCount] = tuning
+  // OpenSSH applies first-wins precedence. Keep BatchMode=yes first for
+  // non-interactive safety, then place user-supplied extra options before
+  // defaults so AGENTBOARD_REMOTE_SSH_OPTS can override ConnectTimeout and
+  // ServerAlive* settings. Setting an env var to 0 omits the CLI flag so
+  // ~/.ssh/config takes precedence.
   const options = [
     '-o', 'BatchMode=yes',
-    '-o', 'ConnectTimeout=3',
     ...extra,
-    '-o', 'ServerAliveInterval=15',
-    '-o', 'ServerAliveCountMax=3',
   ]
-  const resolved = resolveSshSocketNamespace(host, extra)
+  if (connectTimeout > 0) {
+    options.push('-o', `ConnectTimeout=${connectTimeout}`)
+  }
+  if (keepaliveInterval > 0) {
+    options.push('-o', `ServerAliveInterval=${keepaliveInterval}`)
+    if (keepaliveCount > 0) {
+      options.push('-o', `ServerAliveCountMax=${keepaliveCount}`)
+    }
+  }
+  const resolved = resolveSshSocketNamespace(host, extra, tuning)
   if (!resolved) return options
 
   const prefix = channel === 'pty' ? 'pty' : 'ctl'
@@ -132,7 +168,7 @@ export async function resetRemoteSshControlMaster(
   extra = splitSshOptions(config.remoteSshOpts),
   spawnFn: typeof Bun.spawn = Bun.spawn,
 ): Promise<{ controlReset: boolean; ptyReset: boolean; unlinked: string[] }> {
-  const resolved = resolveSshSocketNamespace(host, extra)
+  const resolved = resolveSshSocketNamespace(host, extra, sshOptionTuning())
   const ctlOpts = remoteSshOptions(host, extra, 'control')
   await runSshMuxControl(['ssh', ...ctlOpts, '-O', 'exit', host], spawnFn)
 
