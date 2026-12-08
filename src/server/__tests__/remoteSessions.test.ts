@@ -14,7 +14,10 @@ import {
   enrichSessionsWithStatus,
   cleanupRemoteContentCache,
   remoteContentCache,
+  findOrphanWsSessions,
+  buildReapOrphanWsCommand,
 } from '../remoteSessions'
+import { remoteSshOptions, resetRemoteSshControlMaster } from '../sshOptions'
 import { applyRemoteHarnessMetadata, remoteHarnessProbeCommand } from '../remoteHarnessMetadata'
 import { isValidHostname } from '../config'
 import { TMUX_FIELD_SEPARATOR } from '../tmuxFormat'
@@ -232,6 +235,38 @@ describe('parseTmuxWindows', () => {
     expect(sessions[1].lastResponseAt).toBe(ts2)
     expect(sessions[2].agentType).toBe('antigravity')
     expect(sessions[2].agentSessionId).toBeUndefined()
+  })
+
+  test('parses cpa-gemini --resume session IDs on remote windows', () => {
+    const uuid = '1f041e8e-64eb-46ab-a33f-fc96bb27ae34'
+    const hexId = '45bc2eead3d049a789e879e5442a28d6'
+    const output = [
+      windowLine([
+        'gemini',
+        '0',
+        '@1',
+        'gemini-win',
+        '/work',
+        '1706745600',
+        '1706745000',
+        `cpa-gemini --model gemini4-neon --resume ${uuid}`,
+      ]),
+      windowLine([
+        'gemini',
+        '1',
+        '@2',
+        'gemini-hex',
+        '/work',
+        '1706745600',
+        '1706745000',
+        `cpa-gemini --resume=${hexId}`,
+      ]),
+    ].join('\n')
+    const sessions = parseTmuxWindows('remote-host', output, defaultPrefix, noPrefixes)
+    expect(sessions[0].agentType).toBe('gemini')
+    expect(sessions[0].agentSessionId).toBe(uuid)
+    expect(sessions[1].agentType).toBe('gemini')
+    expect(sessions[1].agentSessionId).toBe(hexId)
   })
 
   test('parses valid tmux output with multiple windows', () => {
@@ -986,5 +1021,92 @@ describe('cleanupRemoteContentCache', () => {
     ])
 
     expect(remoteContentCache.size).toBe(0)
+  })
+})
+
+describe('remoteSshOptions channel isolation and keepalive', () => {
+  test('isolates control and pty ControlPath sockets and enforces 15s keepalive', () => {
+    const saved = process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
+    delete process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
+    try {
+      const ctl = remoteSshOptions('remote-host', [], 'control')
+      const pty = remoteSshOptions('remote-host', [], 'pty')
+
+      expect(ctl.join(' ')).toContain('ServerAliveInterval=15')
+      expect(ctl.join(' ')).toContain('ServerAliveCountMax=3')
+      expect(pty.join(' ')).toContain('ServerAliveInterval=15')
+      expect(pty.join(' ')).toContain('ServerAliveCountMax=3')
+
+      const ctlPath = ctl.find(arg => arg.startsWith('ControlPath='))
+      const ptyPath = pty.find(arg => arg.startsWith('ControlPath='))
+      if (process.getuid) {
+        expect(ctlPath).toMatch(/^ControlPath=\/tmp\/agentboard-ssh-\d+\/ctl-[0-9a-f]{12}-%C$/)
+        expect(ptyPath).toMatch(/^ControlPath=\/tmp\/agentboard-ssh-\d+\/pty-[0-9a-f]{12}-%C$/)
+        expect(ctlPath).not.toBe(ptyPath)
+      }
+    } finally {
+      if (saved === undefined) delete process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
+      else process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX = saved
+    }
+  })
+
+  test('keeps ServerAliveInterval=15 even when multiplexing is disabled', () => {
+    const saved = process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
+    process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX = '0'
+    try {
+      const opts = remoteSshOptions('remote-host', [], 'control')
+      expect(opts.join(' ')).toContain('ServerAliveInterval=15')
+      expect(opts.join(' ')).toContain('ServerAliveCountMax=3')
+      expect(opts.some(arg => arg.startsWith('ControlPath='))).toBe(false)
+    } finally {
+      if (saved === undefined) delete process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX
+      else process.env.AGENTBOARD_REMOTE_SSH_MULTIPLEX = saved
+    }
+  })
+
+  test('resetRemoteSshControlMaster sends ssh -O exit on control channel', async () => {
+    const calls: string[][] = []
+    const fakeSpawn = ((args: string[]) => {
+      calls.push(args)
+      return { exited: Promise.resolve(0), kill() {} }
+    }) as unknown as typeof Bun.spawn
+    const res = await resetRemoteSshControlMaster('remote-host', [], fakeSpawn)
+    expect(res.controlReset).toBe(true)
+    expect(calls.some(args => args[0] === 'ssh' && args.includes('-O') && args.includes('exit') && args.at(-1) === 'remote-host')).toBe(true)
+  })
+})
+
+describe('orphan agentboard-ws-* view session cleanup', () => {
+  function row14(sessionName: string, createdSec: number, attached: string) {
+    return joinTmuxFields([
+      sessionName, '0', '@1', 'win', '/work', '1706745600', String(createdSec),
+      'bash', '$1', '1954', String(createdSec), 'bash', '4000', attached,
+    ])
+  }
+
+  test('identifies only detached ${prefix}-ws-* sessions past grace window and never touches user sessions', () => {
+    const nowSec = 1706745600
+    const output = [
+      row14('paper', nowSec - 86400, '0'),
+      row14('agentbus', nowSec - 86400, '0'),
+      row14('agentboard', nowSec - 86400, '0'),
+      row14('my-ws-project', nowSec - 86400, '0'),
+      row14('agentboard-ws-live-1', nowSec - 86400, '1'),
+      row14('agentboard-ws-starting-2', nowSec - 3, '0'),
+      row14('agentboard-ws-orphan-old', nowSec - 120, '0'),
+    ].join('\n')
+
+    const first = findOrphanWsSessions(output, 'agentboard', new Set(), nowSec, 15)
+    expect(first.orphans).toEqual(['agentboard-ws-orphan-old'])
+    expect([...first.detached].sort()).toEqual(['agentboard-ws-orphan-old', 'agentboard-ws-starting-2'])
+
+    // If starting-2 is still detached on the next poll, it is reaped even with clock skew
+    const second = findOrphanWsSessions(output, 'agentboard', first.detached, nowSec, 15)
+    expect(second.orphans.sort()).toEqual(['agentboard-ws-orphan-old', 'agentboard-ws-starting-2'])
+
+    const cmd = buildReapOrphanWsCommand(['agentboard-ws-orphan-old', 'paper', 'agentbus'], 'agentboard')
+    expect(cmd).toContain('=agentboard-ws-orphan-old')
+    expect(cmd).not.toContain('paper')
+    expect(cmd).not.toContain('agentbus')
   })
 })

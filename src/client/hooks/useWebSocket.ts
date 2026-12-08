@@ -134,6 +134,8 @@ export class WebSocketManager {
   /** Pending verification timer — non-null while awaiting a verify pong. */
   private verifyTimer: number | null = null
   private pageSuspended = false
+  private backgroundAttachment = false
+  private verifyAttachment = false
   private resumeToken: string | undefined
   private resumeClaim = 0
   private checkedReload = false
@@ -326,13 +328,16 @@ export class WebSocketManager {
             // confirmed alive — cancel the verify timeout and resume normal
             // operation with an early heartbeat to catch post-resume flakiness.
             if (this.verifyTimer !== null) {
+              const keepAttachment = this.verifyAttachment && this.hasLiveAttachment()
               this.cancelVerify()
               clientLog('ws_verify_ok', this.wsSnap(), 'info')
               if (this.isHidden()) return
               // Even a surviving socket needs a new verified attachment:
               // tmux focus or the target may have changed during suspension.
-              this.connectionEpoch += 1
-              this.setStatus('connected')
+              if (!keepAttachment) {
+                this.connectionEpoch += 1
+                this.setStatus('connected')
+              }
               this.startHeartbeat(EARLY_HEARTBEAT_MS)
             }
             this.recordOverloadRecovery()
@@ -342,7 +347,8 @@ export class WebSocketManager {
         if (parsed.type === 'terminal-output' || parsed.type === 'terminal-ready' ||
             parsed.type === 'tmux-copy-mode-status' || parsed.type === 'clipboard-offer' ||
             parsed.type === 'terminal-error' || parsed.type === 'terminal-paste-result') {
-          const current = this.status === 'connected' && !this.isHidden() &&
+          const canDeliver = !this.isHidden() || this.backgroundAttachment
+          const current = this.status === 'connected' && canDeliver &&
             (!parsed.sessionId || parsed.sessionId === this.attachedSessionId) &&
             (parsed.attachId === this.attachId || (parsed.attachId === undefined && !this.resumeToken))
           if (!current) {
@@ -379,6 +385,7 @@ export class WebSocketManager {
         clientLog('ws_onclose_stale', { code: e.code, ...this.wsSnap() }, 'info')
         return
       }
+      this.backgroundAttachment = false
       clientLog('ws_onclose', { code: e.code, reason: e.reason, clean: e.wasClean, ...this.wsSnap() }, 'info')
       this.clearConnectTimer()
       this.cancelVerify()
@@ -488,6 +495,7 @@ export class WebSocketManager {
     if (!this.lifecycleStarted) return
 
     this.lifecycleStarted = false
+    this.backgroundAttachment = false
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
     window.removeEventListener('pageshow', this.onPageShow)
     window.removeEventListener('pagehide', this.onPageHide)
@@ -573,11 +581,22 @@ export class WebSocketManager {
   private onVisibilityChange = () => {
     clientLog('ws_visibility', { state: document.visibilityState, ...this.wsSnap() }, 'info')
     if (document.visibilityState === 'visible') {
+      const keepAttachment = this.backgroundAttachment && this.hasLiveAttachment()
+      this.backgroundAttachment = false
       this.pageSuspended = false
-      this.resumeConnection('visibilitychange')
+      this.resumeConnection('visibilitychange', keepAttachment)
+    } else if (!this.pageSuspended && this.hasLiveAttachment()) {
+      this.backgroundAttachment = true
+      this.cancelVerify()
+      this.clearPongTimer()
     } else {
       this.suspendConnection()
     }
+  }
+
+  private hasLiveAttachment(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN && this.status === 'connected' &&
+      this.attachedSessionId !== null && this.readyAttachId === this.attachId
   }
 
   private onPageShow = (e: PageTransitionEvent) => {
@@ -594,6 +613,7 @@ export class WebSocketManager {
   }
 
   private suspendConnection() {
+    this.backgroundAttachment = false
     // Best-effort only: iOS may suspend without delivering this event. Stop
     // rendering traffic when it does arrive; the relay retains the observer
     // and a foreground attach reconstructs the current screen.
@@ -608,7 +628,7 @@ export class WebSocketManager {
     if (!this.manualClose) this.setStatus('reconnecting')
   }
 
-  private resumeConnection(trigger: string) {
+  private resumeConnection(trigger: string, keepAttachment = false) {
     if (this.manualClose || this.isHidden()) return
     const gap = Date.now() - this.lastTick
     this.lastTick = Date.now()
@@ -622,7 +642,7 @@ export class WebSocketManager {
     this.lastResumeAt = Date.now()
     if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer)
     this.reconnectTimer = null
-    if (this.ws?.readyState === WebSocket.OPEN) this.verifyConnection()
+    if (this.ws?.readyState === WebSocket.OPEN) this.verifyConnection(keepAttachment)
     else this.forceReconnect(trigger, true)
   }
 
@@ -636,13 +656,14 @@ export class WebSocketManager {
    * On zombie sockets, send() succeeds silently (data is buffered but never
    * delivered, per WHATWG spec).  The timeout is the real detection mechanism.
    */
-  private verifyConnection() {
+  private verifyConnection(keepAttachment: boolean) {
     this.cancelVerify()
     // Stop heartbeat so an in-flight pong timeout can't race with verify.
     // Both use pingSeq — advancing it here would orphan any pending heartbeat
     // pong, causing pongTimer to fire and kill a healthy socket.
     this.stopHeartbeat()
-    this.setStatus('reconnecting')
+    if (!keepAttachment) this.setStatus('reconnecting')
+    this.verifyAttachment = keepAttachment
     this.pingSeq += 1
     const seq = this.pingSeq
     const ws = this.ws
@@ -666,6 +687,7 @@ export class WebSocketManager {
   }
 
   private cancelVerify() {
+    this.verifyAttachment = false
     if (this.verifyTimer !== null) {
       window.clearTimeout(this.verifyTimer)
       this.verifyTimer = null
@@ -764,7 +786,7 @@ export class WebSocketManager {
     if (this.isHidden()) return
 
     const sendPing = () => {
-      if (this.isHidden()) return
+      if (this.isHidden() && !this.backgroundAttachment) return
       if (this.ws?.readyState !== WebSocket.OPEN) return
       this.pingSeq += 1
       if (!this.send({ type: 'ping', seq: this.pingSeq })) return
@@ -772,6 +794,7 @@ export class WebSocketManager {
       this.clearPongTimer()
       this.pongTimer = window.setTimeout(() => {
         this.pongTimer = null
+        if (this.isHidden() && this.backgroundAttachment) return
         clientLog('ws_pong_timeout', this.wsSnap(), 'info')
         this.destroySocket()
         this.scheduleReconnect()
@@ -913,6 +936,7 @@ export class WebSocketManager {
 
   /** Forcefully close and null out the socket without triggering reconnect. */
   private destroySocket() {
+    this.backgroundAttachment = false
     this.clearConnectTimer()
     this.stopHeartbeat()
     this.cancelVerify()

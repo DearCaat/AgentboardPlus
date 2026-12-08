@@ -60,6 +60,7 @@ async function main() {
     CLAUDE_CONFIG_DIR: claudeDir,
     CODEX_HOME: codexDir,
     AGENTBOARD_ANTIGRAVITY_HOME: path.join(tempRoot, 'antigravity-cli'),
+    CPA_GEMINI_SESSIONS_DIR: path.join(tempRoot, 'cpa-gemini', 'sessions'),
     LOG_FILE: tempLogFile,
     AGENTBOARD_DB_PATH: tempDbPath,
     // Test servers get their own data dir so the single-instance lock
@@ -87,7 +88,7 @@ async function main() {
 
   try {
     await runCommand('node launchd/systemd tests', ['node', '--test', 'launchd/release.test.mjs', 'launchd/scripts.test.mjs', 'systemd/install.test.mjs'], env)
-    await runCommand('script tests', ['bun', 'test', './scripts/verify-platform-lock.test.ts', './scripts/test-process-env.test.ts', './scripts/test-runner-report.test.ts', './scripts/test-runner-child.test.ts'], env)
+    await runCommand('script tests', ['bun', 'test', './scripts/verify-platform-lock.test.ts', './scripts/test-process-env.test.ts', './scripts/test-runner-report.test.ts', './scripts/test-runner-child.test.ts', './scripts/brew-install.test.ts'], env)
 
     // Tests that either mutate globals or are sensitive to global mutations
     // must run in a separate process so they don't race with other test files.

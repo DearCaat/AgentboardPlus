@@ -28,21 +28,14 @@ interface Lease {
   token: string
   access: BoardAccess
   worker: Worker | null
-  remote: RemoteClient | null
+  remotePeer: TerminalPeer | null
+  usingRemote: boolean
   owner: Socket | null
   epoch: number
   claim: number
   retained: boolean
   progressAt: number
   detachedAt: number | null
-}
-interface RemoteClient {
-  peer: TerminalPeer
-  lease: Lease | null
-  access: BoardAccess
-  claim: number
-  detachedAt: number
-  sessionId: string
 }
 
 function sameAccess(previous: BoardAccess, current: BoardAccess): boolean {
@@ -56,16 +49,14 @@ function duration(name: string, fallback: number): number {
 }
 const GRACE_MS = duration('AGENTBOARD_RELAY_GRACE_MS', 60_000)
 const PROGRESS_MS = duration('AGENTBOARD_RELAY_PROGRESS_MS', 90_000)
-const MAX_LEASES = 32
-const MAX_REMOTE_CLIENTS = 32
+const MAX_LEASES = 64
+const MAX_LOCAL_WORKERS = 32
 const MAX_OUTPUT_BYTES = 1024 * 1024
 const TERMINAL_TYPES = new Set(['terminal-attach', 'terminal-detach', 'terminal-input', 'terminal-paste', 'terminal-resize', 'tmux-cancel-copy-mode', 'tmux-check-copy-mode'])
 
 export class TerminalLeases {
   private paneOutput = new PaneOutputRouter(error => this.notify({ type: 'fatal', error }))
   private leases = new Map<string, Lease>()
-  private remoteClients = new Map<string, RemoteClient>()
-  private closingRemote = new Set<Promise<void>>()
   private overloaded = new WeakSet<Socket>()
   private sessions: TerminalSession[] = []
   private colors = true
@@ -79,11 +70,11 @@ export class TerminalLeases {
   private readonly remoteRuntime: TerminalRuntime
 
   constructor(private notify: (message: { type: 'submit'; sessionId: string } | { type: 'group-created' } | { type: 'lease-created' | 'lease-removed'; id: string } | { type: 'fatal'; error: string }) => void,
-    remoteOptions: Pick<TerminalRuntimeOptions, 'createProxy' | 'capture'> = {},
+    remoteOptions: Pick<TerminalRuntimeOptions, 'createProxy' | 'capture' | 'remoteIdleTtlMs' | 'remoteLimit'> = {},
   ) {
+    this.timer.unref?.()
     const spawn = serializedPtySpawn(new Int32Array(this.ptySpawnLock))
     this.remoteRuntime = new TerminalRuntime({
-      singleRemote: true,
       getSession: id => this.sessions.find(session => session.id === id),
       createProxy: options => new SshTerminalProxy({ ...options, spawn }),
       ...remoteOptions,
@@ -94,12 +85,18 @@ export class TerminalLeases {
     this.sessions = sessions
     this.colors = colors
     config.terminalColorsEnabled = colors
-    for (const [token, client] of this.remoteClients) {
-      this.remoteRuntime.reconcileSessions(client.peer)
-      const session = sessions.find(session => session.id === client.sessionId)
-      if (!session?.remote || !canUseSession(client.access, session)) this.releaseRemote(token)
+    this.remoteRuntime.reconcileSessions()
+    for (const lease of this.leases.values()) {
+      const currentRemoteId = lease.remotePeer?.data.currentSessionId
+      if (currentRemoteId) {
+        const session = sessions.find(entry => entry.id === currentRemoteId)
+        if (!session?.remote || !canUseSession(lease.access, session)) {
+          this.remoteRuntime.suspend(lease.remotePeer!)
+          lease.usingRemote = false
+        }
+      }
+      this.post(lease, { type: 'sessions', sessions: sessions.filter(session => canUseSession(lease.access, session)), terminalColorsEnabled: colors })
     }
-    for (const lease of this.leases.values()) this.post(lease, { type: 'sessions', sessions: sessions.filter(session => canUseSession(lease.access, session)), terminalColorsEnabled: colors })
   }
 
   handle(ws: Socket, message: ClientMessage): boolean {
@@ -137,23 +134,26 @@ export class TerminalLeases {
       const session = this.sessions.find(session => session.id === message.sessionId)
       const target = message.tmuxTarget ?? session?.tmuxWindow
       if (!isValidSessionId(message.sessionId) || !session || typeof target !== 'string' || !isValidTmuxTarget(target) || target !== session.tmuxWindow) {
-        if (lease.remote) this.remoteRuntime.suspend(lease.remote.peer)
-        else this.post(lease, { type: 'resume', epoch: lease.epoch })
+        if (lease.remotePeer) this.remoteRuntime.suspend(lease.remotePeer)
+        lease.usingRemote = false
+        this.post(lease, { type: 'resume', epoch: lease.epoch })
         this.send(ws, JSON.stringify({ type: 'terminal-error', sessionId: message.sessionId, attachId: message.attachId, code: 'ERR_INVALID_WINDOW', message: 'Invalid terminal attachment', retryable: false }))
         return true
       }
       if (session.remote && session.host) {
-        const remote = lease.remote ?? this.attachRemoteClient(lease, session.id)
-        if (!remote) return true
-        remote.sessionId = session.id
-      } else {
-        this.releaseRemote(lease.token)
-        if (!lease.worker) this.startWorker(lease)
+        const peer = lease.remotePeer ?? this.createRemotePeer(lease)
+        lease.usingRemote = true
+        this.post(lease, { type: 'suspend' })
+        lease.progressAt = performance.now()
+        return this.remoteRuntime.handle(peer, message)
       }
+      if (lease.remotePeer) this.remoteRuntime.suspend(lease.remotePeer)
+      lease.usingRemote = false
+      if (!lease.worker && !this.startWorker(lease)) return true
     }
-    if (lease.remote) {
+    if (lease.usingRemote && lease.remotePeer) {
       lease.progressAt = performance.now()
-      return this.remoteRuntime.handle(lease.remote.peer, message)
+      return this.remoteRuntime.handle(lease.remotePeer, message)
     }
     if (!lease.worker) return true
     lease.progressAt = performance.now()
@@ -161,72 +161,30 @@ export class TerminalLeases {
     return true
   }
 
-  private attachRemoteClient(lease: Lease, sessionId: string): RemoteClient | null {
-    if (this.remoteClients.size + this.closingRemote.size >= MAX_REMOTE_CLIENTS) {
-      const idle = [...this.remoteClients].filter(([, client]) => !client.lease)
-        .sort(([, a], [, b]) => a.detachedAt - b.detachedAt)[0]
-      if (idle) this.releaseRemote(idle[0])
-      if (lease.owner) this.overload(lease.owner, 'Remote terminal capacity reached')
-      return null
-    }
-    const token = lease.token
+  private createRemotePeer(lease: Lease): TerminalPeer {
     const peer: TerminalPeer = {
-      data: createTerminalPeerData(crypto.randomUUID()),
-      get readyState() { return client.lease?.owner?.readyState ?? 3 },
+      data: createTerminalPeerData(lease.id),
+      get readyState() { return lease.usingRemote && lease.owner ? lease.owner.readyState : 3 },
       send: payload => {
-        const owner = client.lease?.owner
-        if (!owner) return
-        const session = this.sessions.find(session => session.id === peer.data.currentSessionId)
-        if (session && !canUseSession(client.access, session)) {
-          this.releaseRemote(token)
-          return
+        const owner = lease.owner
+        if (!owner || !lease.usingRemote) return
+        const sessionId = peer.data.currentSessionId
+        if (sessionId) {
+          const session = this.sessions.find(entry => entry.id === sessionId)
+          if (session && !canUseSession(lease.access, session)) {
+            this.remoteRuntime.suspend(peer)
+            lease.usingRemote = false
+            return
+          }
         }
         this.sendTerminal(owner, payload)
       },
     }
-    const client: RemoteClient = { peer, lease, access: lease.access, claim: lease.claim, detachedAt: 0, sessionId }
-    this.remoteClients.set(token, client)
-    this.bindRemote(lease, client)
-    return client
-  }
-
-  private bindRemote(lease: Lease, client: RemoteClient) {
-    client.lease = lease
-    client.access = lease.access
-    client.claim = lease.claim
-    lease.remote = client
-    this.post(lease, { type: 'suspend' })
-  }
-
-  private detachRemote(lease: Lease) {
-    const client = lease.remote
-    if (!client) return
-    lease.remote = null
-    client.lease = null
-    client.detachedAt = performance.now()
-    this.remoteRuntime.suspend(client.peer)
-    if (!lease.retained) this.releaseRemote(lease.token)
-  }
-
-  private releaseRemote(token: string) {
-    const client = this.remoteClients.get(token)
-    if (!client) return
-    this.remoteClients.delete(token)
-    const lease = client.lease
-    if (lease) {
-      lease.remote = null
-      this.post(lease, { type: 'resume', epoch: lease.epoch })
-    }
-    client.lease = null
-    const task = this.remoteRuntime.dispose(client.peer)
-    this.closingRemote.add(task)
-    void task.finally(() => this.closingRemote.delete(task))
+    lease.remotePeer = peer
+    return peer
   }
 
   revokeGrant(id: string) {
-    for (const [token, client] of this.remoteClients) {
-      if (client.access.role === 'shared' && client.access.id === id) this.releaseRemote(token)
-    }
     for (const lease of this.leases.values()) {
       if (lease.access.role === 'shared' && lease.access.id === id) {
         lease.owner?.close(1008, 'Access changed')
@@ -242,7 +200,9 @@ export class TerminalLeases {
   close(ws: Socket) {
     const lease = ws.data.lease
     if (!lease || lease.owner !== ws) return
-    this.detachRemote(lease)
+    // Unsubscribe this browser from remote output without touching the shared SSH PTY.
+    if (lease.remotePeer) this.remoteRuntime.suspend(lease.remotePeer)
+    lease.usingRemote = false
     lease.owner = null
     lease.detachedAt = performance.now()
     this.post(lease, { type: 'suspend' })
@@ -260,55 +220,66 @@ export class TerminalLeases {
     const candidate = token ? this.leases.get(token) : undefined
     const access = ws.data.access ?? administrator
     const known = candidate && sameAccess(candidate.access, access) ? candidate : undefined
-    const cached = token ? this.remoteClients.get(token) : undefined
-    const remote = cached && sameAccess(cached.access, access) ? cached : undefined
-    if (claim <= (known?.claim ?? remote?.claim ?? 0)) {
+    if (known && claim <= known.claim) {
       ws.close(1008, 'Obsolete terminal connection')
       return
     }
     // Repeated handshake on the current socket cannot abandon an existing observer.
     if (ws.data.lease && ws.data.lease !== known) this.retire(ws.data.lease)
-    const lease = known ?? this.create(ws, claim, true, remote ? token : undefined)
+    const lease = known ?? this.create(ws, claim, true)
     if (!lease) return
     if (known) {
-      this.detachRemote(lease)
-      const old = lease.owner
-      lease.owner = ws
-      lease.epoch++
-      lease.access = access
-      lease.claim = claim
-      lease.detachedAt = null
-      lease.progressAt = performance.now()
-      ws.data.lease = lease
-      this.post(lease, { type: 'resume', epoch: lease.epoch })
+      if (known.remotePeer) this.remoteRuntime.suspend(known.remotePeer)
+      known.usingRemote = false
+      const old = known.owner
+      known.owner = ws
+      known.epoch++
+      known.access = access
+      known.claim = claim
+      known.detachedAt = null
+      known.progressAt = performance.now()
+      ws.data.lease = known
+      this.post(known, { type: 'resume', epoch: known.epoch })
       if (old && old !== ws) old.close(4001, 'Terminal resumed elsewhere')
-    }
-    if (remote) {
-      const session = this.sessions.find(entry => entry.id === remote.sessionId)
-      if (session && canUseSession(access, session)) this.bindRemote(lease, remote)
-      else this.releaseRemote(lease.token)
     }
     this.send(ws, JSON.stringify({ type: 'terminal-lease', token: lease.token }))
   }
 
+  private activeLocalWorkers(): number {
+    let count = 0
+    for (const lease of this.leases.values()) if (lease.worker) count++
+    return count
+  }
+
   private create(ws: Socket, claim: number, retained: boolean, token: string = crypto.randomUUID()): Lease | null {
     this.sweep()
-    if (this.leases.size + this.retiring.size >= MAX_LEASES) {
+    if (this.leases.size >= MAX_LEASES || this.activeLocalWorkers() + this.retiring.size >= MAX_LOCAL_WORKERS) {
       const idle = [...this.leases.values()].find(lease => !lease.owner)
       if (idle) this.retire(idle)
     }
-    if (this.leases.size + this.retiring.size >= MAX_LEASES) { this.overload(ws, 'Terminal capacity reached'); return null }
+    if (this.leases.size >= MAX_LEASES || this.activeLocalWorkers() + this.retiring.size >= MAX_LOCAL_WORKERS) {
+      this.overload(ws, 'Terminal capacity reached')
+      return null
+    }
     const id = crypto.randomUUID()
-    const lease: Lease = { id, token, access: ws.data.access ?? administrator, worker: null, remote: null, owner: ws, epoch: 1, claim, retained, progressAt: performance.now(), detachedAt: null }
+    const lease: Lease = { id, token, access: ws.data.access ?? administrator, worker: null, remotePeer: null, usingRemote: false, owner: ws, epoch: 1, claim, retained, progressAt: performance.now(), detachedAt: null }
     this.leases.set(token, lease)
     this.notify({ type: 'lease-created', id })
     ws.data.lease = lease
     return lease
   }
 
-  private startWorker(lease: Lease): void {
+  private startWorker(lease: Lease): boolean {
+    if (this.activeLocalWorkers() + this.retiring.size >= MAX_LOCAL_WORKERS) {
+      const idle = [...this.leases.values()].find(entry => entry !== lease && !entry.owner && entry.worker)
+      if (idle) this.retire(idle)
+    }
+    if (this.activeLocalWorkers() + this.retiring.size >= MAX_LOCAL_WORKERS) {
+      if (lease.owner) this.overload(lease.owner, 'Terminal capacity reached')
+      return false
+    }
     // Negotiating a resume token does not imply a terminal is visible. Keep
-    // dashboard-only documents lightweight; only a valid attach needs a realm.
+    // dashboard-only documents lightweight; only a valid local attach needs a realm.
     const workerPath = resolveWorkerPath('terminalSessionWorker')
     const worker = this.idleWorkers.pop() ?? new Worker(workerPath, { type: 'module', env: workerEnvironment(), smol: true })
     lease.worker = worker
@@ -317,10 +288,10 @@ export class TerminalLeases {
       if (message.type === 'pane-subscribe' || message.type === 'pane-release' || message.type === 'pane-credit') { this.paneOutput.handle(worker, message); return }
       if (message.type === 'send') {
         const owner = lease.owner
-        if (owner && !lease.remote && message.epoch === lease.epoch) this.sendTerminal(owner, message.payload)
+        if (owner && !lease.usingRemote && message.epoch === lease.epoch) this.sendTerminal(owner, message.payload)
         this.post(lease, { type: 'credit', sequence: message.sequence })
       } else if (message.type === 'overflow') {
-        if (lease.owner && !lease.remote && message.epoch === lease.epoch) this.overload(lease.owner, 'Terminal output needs resynchronization')
+        if (lease.owner && !lease.usingRemote && message.epoch === lease.epoch) this.overload(lease.owner, 'Terminal output needs resynchronization')
       } else if (message.type === 'submit' || message.type === 'group-created') this.notify(message)
     }
     worker.onerror = () => {
@@ -330,6 +301,7 @@ export class TerminalLeases {
     }
     this.post(lease, { type: 'init', id: lease.id, ptySpawnLock: this.ptySpawnLock, sessions: this.sessions.filter(session => canUseSession(lease.access, session)), terminalColorsEnabled: this.colors })
     this.post(lease, { type: 'resume', epoch: lease.epoch })
+    return true
   }
 
   private sendTerminal(ws: Socket, raw: string) {
@@ -384,7 +356,11 @@ export class TerminalLeases {
   private retire(lease: Lease) {
     if (!this.leases.delete(lease.token)) return
     this.notify({ type: 'lease-removed', id: lease.id })
-    this.detachRemote(lease)
+    if (lease.remotePeer) {
+      void this.remoteRuntime.dispose(lease.remotePeer)
+      lease.remotePeer = null
+    }
+    lease.usingRemote = false
     lease.owner = null
     const worker = lease.worker
     if (!worker) return
@@ -416,9 +392,7 @@ export class TerminalLeases {
   async shutdown() {
     clearInterval(this.timer)
     for (const lease of this.leases.values()) this.retire(lease)
-    await Promise.allSettled(this.retiring)
-    for (const token of this.remoteClients.keys()) this.releaseRemote(token)
-    await Promise.allSettled(this.closingRemote)
+    await Promise.allSettled([...this.retiring, this.remoteRuntime.shutdown()])
     await this.paneOutput.shutdown()
   }
 }

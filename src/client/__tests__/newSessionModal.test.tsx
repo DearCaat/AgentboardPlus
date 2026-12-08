@@ -321,4 +321,70 @@ describe('NewSessionModal component', () => {
       renderer.unmount()
     })
   })
+
+  test('shows Gemini model and mode options and updates command', () => {
+    setupDom()
+    const created: Array<{ path: string; name?: string; command?: string }> = []
+    let renderer!: TestRenderer.ReactTestRenderer
+
+    act(() => {
+      renderer = TestRenderer.create(
+        <NewSessionModal
+          isOpen
+          onClose={() => {}}
+          onCreate={(path, name, command) => {
+            created.push({ path, name, command })
+          }}
+          defaultProjectDir="/base"
+          commandPresets={DEFAULT_PRESETS}
+          defaultPresetId="claude"
+          activeProjectPath="/repo"
+        />
+      )
+    })
+
+    const geminiPreset = renderer.root.findAllByType('button').find((button) => {
+      const children = Array.isArray(button.props.children)
+        ? button.props.children
+        : [button.props.children]
+      return children.some((c: unknown) => c === 'Gemini')
+    })
+    if (!geminiPreset) {
+      throw new Error('Expected Gemini preset button')
+    }
+
+    act(() => {
+      geminiPreset.props.onClick()
+    })
+
+    const optionsBox = renderer.root.findByProps({ 'data-testid': 'gemini-options' })
+    const modelButton = optionsBox.findAllByType('button').find((b) => b.props.children === 'gemini4-neon')
+    const modeButton = optionsBox.findAllByType('button').find((b) => b.props.children === 'task')
+    if (!modelButton || !modeButton) {
+      throw new Error('Expected Gemini model and mode option buttons')
+    }
+
+    act(() => {
+      modelButton.props.onClick()
+    })
+    act(() => {
+      modeButton.props.onClick()
+    })
+
+    expect(renderer.root.findAllByType('input')[0].props.value).toBe(
+      'cpa-gemini --model gemini4-neon --mode task'
+    )
+
+    act(() => {
+      renderer.root.findByType('form').props.onSubmit({ preventDefault: () => {} })
+    })
+
+    expect(created).toEqual([
+      { path: '/repo', name: undefined, command: 'cpa-gemini --model gemini4-neon --mode task' },
+    ])
+
+    act(() => {
+      renderer.unmount()
+    })
+  })
 })

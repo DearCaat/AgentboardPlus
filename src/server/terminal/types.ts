@@ -69,6 +69,7 @@ interface TerminalProxyOptions {
   monitorTargets?: boolean
   host?: string
   sshOptions?: string[]
+  controlSshOptions?: string[]
   // Give a retained relay terminal its own view of a single remote window.
   isolateRemoteWindow?: boolean
   commandTimeoutMs?: number

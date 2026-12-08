@@ -4727,6 +4727,9 @@ function getResumeCommandTemplate(agentType: AgentType): string {
   if (agentType === 'omp') {
     return config.ompResumeCmd
   }
+  if (agentType === 'gemini') {
+    return config.geminiResumeCmd
+  }
   return config.codexResumeCmd
 }
 
@@ -5422,7 +5425,8 @@ async function createAndStartSshProxy(
   host: string,
   attachSeq: number
 ): Promise<ITerminalProxy | null> {
-  const sshOptions = remoteSshOptions(host)
+  const sshOptions = remoteSshOptions(host, undefined, 'pty')
+  const controlSshOptions = remoteSshOptions(host, undefined, 'control')
   const sessionName = sshTerminalSessionName(config.tmuxSession, ws.data.connectionId, attachSeq)
 
   const terminal = new SshTerminalProxy({
@@ -5431,6 +5435,7 @@ async function createAndStartSshProxy(
     baseSession: '', // not used for SSH standalone sessions
     host,
     sshOptions,
+    controlSshOptions,
     commandTimeoutMs: config.remoteTimeoutMs,
     onData: (data) => {
       // Guard: ignore output from proxies that have been replaced.
@@ -5713,7 +5718,7 @@ async function captureTmuxHistory(target: string): Promise<string | null> {
 
 async function runRemoteTmux(host: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const remoteCmd = `tmux -u ${args.map(a => shellQuote(a)).join(' ')}`
-  const opts = remoteSshOptions(host)
+  const opts = remoteSshOptions(host, undefined, 'control')
   const proc = Bun.spawn(['ssh', ...opts, host, remoteCmd], { stdout: 'pipe', stderr: 'pipe', env: sanitizedTmuxEnv() })
 
   const timeout = setTimeout(() => { try { proc.kill() } catch {} }, 10_000)
@@ -5754,7 +5759,7 @@ async function checkRemoteImageUpload(host: string): Promise<'passed' | 'failed'
 }
 
 async function runRemoteSsh(host: string, remoteCmd: string, stdin?: Buffer, timeoutMs = stdin ? 45_000 : 10_000): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const opts = remoteSshOptions(host)
+  const opts = remoteSshOptions(host, undefined, 'control')
   const proc = Bun.spawn(['ssh', ...opts, host, remoteCmd], { stdout: 'pipe', stderr: 'pipe', stdin, env: sanitizedTmuxEnv() })
 
   const timeout = setTimeout(() => { try { proc.kill() } catch {} }, timeoutMs)

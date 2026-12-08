@@ -70,7 +70,36 @@ final class NativeParityUITests: XCTestCase {
     private func tap(_ title: String, in app: XCUIApplication, preferUp: Bool = false) {
         let button = app.buttons[title]; reveal(button, in: app, preferUp: preferUp); button.tap()
     }
-    private func tapMenu(_ title: String, in app: XCUIApplication) {
+    /// SavedDetailView's pin button sends a PATCH, disables itself and shows
+    /// "Waiting for server…" until the reload relabels it. On a starved runner the
+    /// app can drop the synthesized tap: no request starts and the label stays.
+    /// Retap only while the button still shows `title`, is enabled and no request
+    /// is pending. A second tap after one that arrived would undo the change.
+    private func togglePin(from title: String, to next: String, in app: XCUIApplication) {
+        let control = app.buttons.matching(NSPredicate(format: "label IN %@", ["Pin", "Unpin"])).firstMatch
+        let waiting = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Waiting for server…")).firstMatch
+        func arrived() -> Bool { waiting.exists || (control.exists && (control.label == next || !control.isEnabled)) }
+        for attempt in 0..<3 {
+            reveal(control, in: app, preferUp: attempt > 0)
+            XCTAssertEqual(control.label, title)
+            control.tap()
+            var landed = waitUntil(timeout: 5, arrived)
+            // The list can scroll the row away; find it again before judging the tap.
+            if !landed { reveal(control, in: app, preferUp: true); landed = arrived() }
+            if landed {
+                reveal(control, in: app, preferUp: true)
+                XCTAssertTrue(waitUntil(timeout: 15) { !waiting.exists && control.exists && control.label == next && control.isEnabled },
+                              "\(title) did not become \(next)")
+                return
+            }
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            attachment.name = "pin-tap-dropped"; attachment.lifetime = .keepAlways
+            XCTContext.runActivity(named: "\(title) tap started no request; tap again") { $0.add(attachment) }
+        }
+        XCTFail("\(title) tap never reached the app")
+    }
+    private func tapSessionAction(_ title: String, in app: XCUIApplication) {
+        app.openNativeMenu(app.buttons["Session actions"])
         app.tapNativeMenuAction(title)
     }
 
@@ -91,8 +120,9 @@ final class NativeParityUITests: XCTestCase {
         replace(field, name); field.typeText("\n")
         let row = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
         reveal(row, in: app)
-        XCTAssertTrue(row.waitForExistence(timeout: 10)); XCTAssertTrue(row.isHittable); row.tap()
-        XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(row.waitForExistence(timeout: 10)); XCTAssertTrue(row.isHittable)
+        let id = String(row.identifier.dropFirst("session-".count))
+        XCTAssertTrue(app.tapSessionRowControl(row, session: id, opening: app.webViews.firstMatch, timeout: 10))
         XCTAssertTrue(app.waitForTerminalInput(), app.debugDescription)
     }
     func testDirectoryBrowserPresetAndDuplicate() {
@@ -116,11 +146,11 @@ final class NativeParityUITests: XCTestCase {
         app.buttons["Create"].tap()
         XCTAssertTrue(app.waitForTerminalInput(), "Created terminal did not attach\n" + app.debugDescription)
         XCTAssertTrue(app.webViews.firstMatch.exists)
-        app.buttons["Session actions"].tap(); tapMenu("Duplicate session", in: app)
+        tapSessionAction("Duplicate session", in: app)
         XCTAssertTrue(app.textFields["session-command"].waitForExistence(timeout: 5))
         XCTAssertTrue((app.textFields["session-project"].value as? String ?? "").hasSuffix("/tmp/ab-ios-parity/project"))
         app.buttons["Cancel"].tap()
-        app.buttons["Session actions"].tap(); tapMenu("Hibernate session", in: app)
+        tapSessionAction("Hibernate session", in: app)
         app.tapVisibleConfirmation("confirm-end-session", inSheet: "Hibernate session")
         XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 15))
         app.buttons["Library"].tap(); search(name, in: app)
@@ -137,8 +167,8 @@ final class NativeParityUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Resume session"].waitForExistence(timeout: 5))
         capture("saved-detail-top")
         XCTAssertFalse(app.buttons["Archive session"].exists, "Archived sessions must not offer Archive again")
-        tap("Pin", in: app)
-        tap("Unpin", in: app)
+        togglePin(from: "Pin", to: "Unpin", in: app)
+        togglePin(from: "Unpin", to: "Pin", in: app)
         capture("saved-detail")
         tap("parity-saved-transcript", in: app)
         XCTAssertTrue(app.navigationBars["Transcript"].waitForExistence(timeout: 5))
@@ -167,9 +197,9 @@ final class NativeParityUITests: XCTestCase {
         app.buttons["Filter and sort"].tap(); XCTAssertTrue(app.navigationBars["Filter and sort"].waitForExistence(timeout: 5)); capture("filters")
         tap("Clear filters", in: app); app.buttons["Done"].tap()
         openSession("native-live-one", in: app)
-        app.buttons["Session actions"].tap(); tapMenu("Media and links", in: app)
+        tapSessionAction("Media and links", in: app)
         XCTAssertTrue(app.navigationBars["Media and links"].waitForExistence(timeout: 5)); capture("media-empty"); app.buttons["Done"].tap()
-        app.buttons["Session actions"].tap(); tapMenu("Attach file", in: app)
+        tapSessionAction("Attach file", in: app)
         XCTAssertTrue(app.buttons["Choose file"].waitForExistence(timeout: 5)); capture("attach-file")
         app.buttons["Choose file"].tap()
         let filePicker = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
@@ -188,7 +218,7 @@ final class NativeParityUITests: XCTestCase {
         let actions = app.buttons["Session actions"]
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: actions)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
-        actions.tap(); tapMenu("Number keys", in: app)
+        tapSessionAction("Number keys", in: app)
         XCTAssertTrue(app.buttons["7"].waitForExistence(timeout: 5))
         let keyRows = ["1", "4", "7", ".", "Delete"].map { app.buttons[$0] }
         for key in keyRows { XCTAssertGreaterThanOrEqual(key.frame.height, 44); XCTAssertTrue(key.isHittable) }
@@ -237,7 +267,7 @@ final class NativeParityUITests: XCTestCase {
         let app = app()
         openSession("native-live-one", in: app)
         XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 10))
-        app.buttons["Session actions"].tap(); tapMenu("Attach file", in: app)
+        tapSessionAction("Attach file", in: app)
         chooseFirstPhoto(in: app)
         XCTAssertTrue(app.buttons["confirm-attachments"].waitForExistence(timeout: 10))
         // A fresh picker selection must append only the explicit new selection,
@@ -271,13 +301,19 @@ final class NativeParityUITests: XCTestCase {
         let add = app.buttons["Add"]
         XCTAssertTrue(add.waitForExistence(timeout: 3), app.debugDescription)
         add.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap()
+        // PhotosUI keeps its remote sheet up while it loads the selection, and the
+        // review sheet can show confirm-attachments underneath it first. Indexed
+        // queries such as reveal's navigation bars fail while that remote tree
+        // closes. Do not continue until the picker grid has gone.
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: photo)
+        XCTAssertEqual(XCTWaiter.wait(for: [closed], timeout: 30), .completed, "Photo picker did not close after Add")
     }
 
     func testFilePickerUploadAndInsert() {
         let app = app()
         openSession("native-live-one", in: app)
         XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 10))
-        app.buttons["Session actions"].tap(); tapMenu("Attach file", in: app)
+        tapSessionAction("Attach file", in: app)
         app.buttons["Choose file"].tap()
         // Files can reopen the last folder. Do not navigate away from an already visible fixture.
         let picker = app.navigationBars["FullDocumentManagerViewControllerNavigationBar"]
@@ -357,8 +393,7 @@ final class NativeParityUITests: XCTestCase {
         let toggle = app.switches["Session ID prefix"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
         let before = toggle.value as? String
-        toggle.coordinate(withNormalizedOffset: .init(dx: 0.9, dy: 0.5)).tap()
-        XCTAssertTrue(waitUntil(timeout: 5) { toggle.value as? String != before }, "Session ID prefix did not toggle.")
+        XCTAssertTrue(app.toggleSyncedSetting(toggle), "Session ID prefix did not toggle.")
         if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() }
         if app.buttons["Done"].exists { app.buttons["Done"].tap() }
         else { app.buttons["Close"].firstMatch.tap() }
@@ -399,8 +434,7 @@ final class NativeParityUITests: XCTestCase {
             let setting = app.switches[title]
             XCTAssertTrue(setting.waitForExistence(timeout: 5))
             let before = setting.value as? String
-            setting.coordinate(withNormalizedOffset: .init(dx: 0.9, dy: 0.5)).tap()
-            XCTAssertNotEqual(setting.value as? String, before)
+            XCTAssertTrue(app.toggleSyncedSetting(setting), "\(title) did not toggle.")
             if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() }
             if !app.buttons["Done"].exists { app.buttons["Close"].firstMatch.tap() }
             if app.buttons["Done"].exists { app.buttons["Done"].tap() }
@@ -408,7 +442,7 @@ final class NativeParityUITests: XCTestCase {
             XCTAssertTrue(search.waitForExistence(timeout: 5))
             replace(search, title); search.typeText("\n")
             XCTAssertNotEqual(setting.value as? String, before)
-            setting.coordinate(withNormalizedOffset: .init(dx: 0.9, dy: 0.5)).tap()
+            XCTAssertTrue(app.toggleSyncedSetting(setting), "\(title) did not toggle back.")
             XCTAssertEqual(setting.value as? String, before)
             capture(title == "Keyboard autocorrect" ? "autocorrect-setting" : "overview-setting")
             if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() }

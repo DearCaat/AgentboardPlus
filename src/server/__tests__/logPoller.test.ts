@@ -41,6 +41,7 @@ const originalOmpAgentDir = process.env.PI_CODING_AGENT_DIR
 const originalAgentboardData = process.env.AGENTBOARD_DATA_DIR
 const originalDevinCliDir = process.env.DEVIN_CLI_DIR
 const originalGrok = process.env.GROK_HOME
+const originalGemini = process.env.CPA_GEMINI_SESSIONS_DIR
 
 function setTmuxOutput(target: string, content: string) {
   tmuxOutputs.set(target, content)
@@ -235,6 +236,7 @@ beforeEach(async () => {
   process.env.AGENTBOARD_DATA_DIR = path.join(tempRoot, 'agentboard')
   process.env.DEVIN_CLI_DIR = path.join(tempRoot, 'devin')
   process.env.GROK_HOME = path.join(tempRoot, 'grok')
+  process.env.CPA_GEMINI_SESSIONS_DIR = path.join(tempRoot, 'cpa-gemini', 'sessions')
 
   bunAny.spawnSync = ((args: string[]) => {
     const tmuxSubcommand = args[1] === '-u' ? args[2] : args[1]
@@ -276,6 +278,8 @@ afterEach(async () => {
   else delete process.env.DEVIN_CLI_DIR
   if (originalGrok) process.env.GROK_HOME = originalGrok
   else delete process.env.GROK_HOME
+  if (originalGemini) process.env.CPA_GEMINI_SESSIONS_DIR = originalGemini
+  else delete process.env.CPA_GEMINI_SESSIONS_DIR
   await fs.rm(tempRoot, { recursive: true, force: true })
 })
 
@@ -1549,6 +1553,53 @@ describe('LogPoller', () => {
     expect(discovered).toEqual([{ newOrphans: 1 }])
 
     db.close()
+  })
+
+  test('pollChanged keeps Claude child transcripts out of the parent session', async () => {
+    const db = initDatabase({ path: ':memory:' })
+    try {
+      const registry = new SessionRegistry()
+      const poller = new LogPoller(db, registry, { matchWorkerClient: new InlineMatchWorkerClient() })
+      const sessionId = 'claude-parent-watch'
+      const projectPath = path.join(tempRoot, 'parent')
+      const logDir = path.join(process.env.CLAUDE_CONFIG_DIR ?? '', 'projects', encodeProjectPath(projectPath))
+      const parentPath = path.join(logDir, `${sessionId}.jsonl`)
+      const childPath = path.join(logDir, sessionId, 'subagents', 'agent-example.jsonl')
+      const parentPrompt = 'Review the parent project before publishing'
+      const childPrompt = 'Review only the documentation for this child assignment'
+      await fs.mkdir(path.dirname(childPath), { recursive: true })
+      await fs.writeFile(parentPath, buildUserLogEntry(parentPrompt, { sessionId, cwd: projectPath }) + '\n')
+      await fs.writeFile(childPath, buildUserLogEntry(childPrompt, {
+        sessionId, cwd: projectPath, agentId: 'example', isSidechain: true,
+      }) + '\n')
+
+      await poller.pollChanged([childPath])
+      expect(db.getSessionById(sessionId)).toBeNull()
+
+      await poller.pollChanged([parentPath])
+      const parent = db.getSessionById(sessionId)
+      expect(parent).toMatchObject({ logFilePath: parentPath, lastUserMessage: parentPrompt })
+      await poller.pollChanged([childPath])
+      expect(db.getSessionById(sessionId)).toEqual(parent)
+
+      // Simulate a session created by an earlier watcher that saw the child first.
+      db.updateSession(sessionId, {
+        logFilePath: childPath,
+        lastUserMessage: childPrompt,
+        lastKnownLogSize: (await fs.stat(childPath)).size,
+        currentWindow: baseSession.tmuxWindow,
+      })
+      await poller.pollChanged([parentPath, childPath])
+      expect(db.getSessionById(sessionId)).toMatchObject({
+        logFilePath: parentPath,
+        lastUserMessage: parentPrompt,
+        lastKnownLogSize: (await fs.stat(parentPath)).size,
+        currentWindow: baseSession.tmuxWindow,
+      })
+      expect(db.getSessionByLogPath(childPath)).toBeNull()
+    } finally {
+      db.close()
+    }
   })
 
   test('does not fire onOrphanSessionsDiscovered when no new orphans are created', async () => {

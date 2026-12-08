@@ -15,7 +15,7 @@ import {
   scanAllLogDirs,
 } from '../logDiscovery'
 
-import { extractLastUserMessageFromLog, findLogsWithExactMessage, extractLastEntryTimestamp, extractRecentUserMessagesFromTmux } from '../logMatcher'
+import { extractLastUserMessageFromLog, findLogsWithExactMessage, extractLastEntryTimestamp, extractLastResponseTimestamp, extractRecentUserMessagesFromTmux } from '../logMatcher'
 
 let tempRoot: string
 let claudeDir: string
@@ -29,6 +29,7 @@ const originalAgentboardData = process.env.AGENTBOARD_DATA_DIR
 const originalAntigravity = process.env.AGENTBOARD_ANTIGRAVITY_HOME
 const originalGrok = process.env.GROK_HOME
 const originalOmpAgent = process.env.PI_CODING_AGENT_DIR
+const originalGeminiDir = process.env.CPA_GEMINI_SESSIONS_DIR
 
 beforeEach(async () => {
   tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agentboard-logs-'))
@@ -43,6 +44,7 @@ beforeEach(async () => {
   process.env.AGENTBOARD_ANTIGRAVITY_HOME = path.join(tempRoot, 'antigravity-cli')
   process.env.GROK_HOME = path.join(tempRoot, 'grok')
   process.env.PI_CODING_AGENT_DIR = ompAgentDir
+  process.env.CPA_GEMINI_SESSIONS_DIR = path.join(tempRoot, 'cpa-gemini-sessions')
 })
 
 afterEach(async () => {
@@ -60,6 +62,8 @@ afterEach(async () => {
   else delete process.env.GROK_HOME
   if (originalOmpAgent) process.env.PI_CODING_AGENT_DIR = originalOmpAgent
   else delete process.env.PI_CODING_AGENT_DIR
+  if (originalGeminiDir) process.env.CPA_GEMINI_SESSIONS_DIR = originalGeminiDir
+  else delete process.env.CPA_GEMINI_SESSIONS_DIR
   await fs.rm(tempRoot, { recursive: true, force: true })
 })
 
@@ -506,5 +510,76 @@ describe('isPiSubagent', () => {
     await fs.writeFile(logPath, '')
 
     expect(isPiSubagent(logPath)).toBe(false)
+  })
+})
+
+describe('cpa-gemini session discovery', () => {
+  const originalHome = process.env.HOME
+  const originalEnvDir = process.env.CPA_GEMINI_SESSIONS_DIR
+
+  afterEach(() => {
+    if (originalHome) process.env.HOME = originalHome
+    else delete process.env.HOME
+    if (originalEnvDir) process.env.CPA_GEMINI_SESSIONS_DIR = originalEnvDir
+    else delete process.env.CPA_GEMINI_SESSIONS_DIR
+  })
+
+  test('discovers transcripts from CPA_GEMINI_SESSIONS_DIR and extracts metadata', async () => {
+    const geminiDir = process.env.CPA_GEMINI_SESSIONS_DIR!
+    const projectDir = path.join(geminiDir, '-tmp-gemini-proj')
+    await fs.mkdir(projectDir, { recursive: true })
+    const logPath = path.join(projectDir, 'gemini-sess-1.jsonl')
+    const replyAt = '2026-12-03T10:00:05.000Z'
+    const lines = [
+      JSON.stringify({
+        type: 'session',
+        id: 'gemini-sess-1',
+        sessionId: 'gemini-sess-1',
+        cwd: '/tmp/gemini-proj',
+        timestamp: '2026-12-03T10:00:00.000Z',
+        model: 'gemini4-h',
+        mode: 'ask',
+      }),
+      JSON.stringify({
+        type: 'user',
+        sessionId: 'gemini-sess-1',
+        cwd: '/tmp/gemini-proj',
+        timestamp: '2026-12-03T10:00:01.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'Summarize the diff' }] },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'gemini-sess-1',
+        timestamp: replyAt,
+        message: { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+      }),
+    ]
+    await fs.writeFile(logPath, `${lines.join('\n')}\n`)
+
+    expect(getLogSearchDirs()).toContain(geminiDir)
+    expect(scanAllLogDirs()).toContain(logPath)
+    expect(inferAgentTypeFromPath(logPath)).toBe('gemini')
+    expect(extractSessionId(logPath)).toBe('gemini-sess-1')
+    expect(extractProjectPath(logPath)).toBe('/tmp/gemini-proj')
+    expect(extractLastResponseTimestamp(logPath, 'gemini')).toBe(replyAt)
+    expect(extractRecentUserMessagesFromTmux('❯ Summarize the diff\nWorking...\n', 1, 'gemini')).toEqual([
+      'Summarize the diff',
+    ])
+  })
+
+  test('falls back to ~/.cpa-gemini/sessions when CPA_GEMINI_SESSIONS_DIR is unset', async () => {
+    delete process.env.CPA_GEMINI_SESSIONS_DIR
+    const fakeHome = path.join(tempRoot, 'gemini-home')
+    const defaultDir = path.join(fakeHome, '.cpa-gemini', 'sessions')
+    const projectDir = path.join(defaultDir, '-tmp-proj')
+    await fs.mkdir(projectDir, { recursive: true })
+    const logPath = path.join(projectDir, 'gemini-default-1.jsonl')
+    await fs.writeFile(logPath, '{}\n')
+    process.env.HOME = fakeHome
+
+    expect(getLogSearchDirs()).toContain(defaultDir)
+    expect(getLogWatchParentDirs()).toContain(path.join(fakeHome, '.cpa-gemini'))
+    expect(scanAllLogDirs()).toContain(logPath)
+    expect(inferAgentTypeFromPath(logPath)).toBe('gemini')
   })
 })

@@ -31,9 +31,9 @@ class SshTerminalProxy extends TerminalProxyBase {
   constructor(options: ConstructorParameters<typeof TerminalProxyBase>[0]) {
     super(options)
     const host = this.options.host ?? ''
-    const sshOptions = this.options.sshOptions ?? []
+    const controlSshOptions = this.options.controlSshOptions ?? this.options.sshOptions ?? []
     this.sshCommandTimeoutMs = this.options.commandTimeoutMs ?? 10_000
-    this.sshArgs = ['ssh', ...sshOptions, host]
+    this.sshArgs = ['ssh', ...controlSshOptions, host]
   }
 
   getMode(): 'ssh' {

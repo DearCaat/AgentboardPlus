@@ -14,10 +14,15 @@ trap ci_diagnostics_stop EXIT
 if [ -z "${IOS_TEST_PRODUCTS_DIR:-}" ]; then ci_phase build ./ios/scripts/build-for-testing.sh; fi
 export IOS_TEST_PRODUCTS_DIR=${IOS_TEST_PRODUCTS_DIR:-ios/.build/Build/Products}
 source ios/scripts/ci-simulator.sh
+source ios/scripts/ci-priority.sh
+ci_raise_priority
 # Finish cold Simulator boot before fixture services compete for CPU and process slots.
 # The workflow starts the boot before dependency setup and passes IOS_SIMULATOR_UDID.
 udid=$(ci_phase simulator-start ci_start_simulator)
 ci_phase simulator-ready xcrun simctl bootstatus "$udid" -b
+ci_background_diagnosticd
+# `log show --start` reads the host's local time.
+batch_started=$(date '+%Y-%m-%d %H:%M:%S')
 fixture_root=/tmp/ab-ios-parity
 fixture_archive="/tmp/ab-ios-fixture-logs/$mode-$shard-$$"
 mkdir "$fixture_root"
@@ -39,6 +44,7 @@ cleanup() {
   done || true
   for pid in "${pids[@]}" ${photos_pid:-}; do wait "$pid" 2>/dev/null || true; done
   mkdir -p /tmp/ab-ios-fixture-logs && mv "$fixture_root" "$fixture_archive" || archive_status=$?
+  ci_capture_drag_log "$udid" "$batch_started"
   ci_diagnostics_stop
   if [ "$status" -ne 0 ]; then return "$status"; fi
   return "$archive_status"
@@ -91,6 +97,8 @@ if needs media-activity-fixture; then
   }
   ci_phase media-ready wait_media
 fi
+# Fixtures keep the raised priority; xcodebuild and simctl run at the default.
+ci_restore_priority
 # Each batch gets fresh app preferences and Documents, even on a warm Simulator.
 ci_phase app-uninstall xcrun simctl uninstall "$udid" dev.agentboard.ios-spike 2>/dev/null || true
 ci_phase app-install xcrun simctl install "$udid" "$IOS_TEST_PRODUCTS_DIR/Debug-iphonesimulator/AgentboardSpike.app"
@@ -106,6 +114,9 @@ for pid in "${pids[@]}"; do
     exit 1
   fi
 done
+if [ "${IOS_E2E_WAIT_FOR_LOAD:-0}" = 1 ]; then
+  ci_phase load-settled wait_load_settled "${IOS_E2E_LOAD_THRESHOLD:-25}" "${IOS_E2E_LOAD_WAIT_SECONDS:-900}"
+fi
 if needs backend; then ci_phase backend-pre-tests wait_backend_ready "$backend_pid" 180; fi
 ci_phase tests ./ios/scripts/test-e2e.sh "$udid" "$mode" "$shard"
 if needs files; then ci_phase files-export-verify bash ios/scripts/verify-file-export.sh "$udid" "$fixture_root/export-expected.pdf"; fi

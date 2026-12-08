@@ -783,6 +783,14 @@ export function useTerminal({
 
       terminal.open(container)
       const textarea = terminal.textarea
+      if (textarea) {
+        textarea.setAttribute('writingsuggestions', 'false')
+        textarea.setAttribute('data-ms-editor', 'false')
+        textarea.setAttribute('autocomplete', 'off')
+        textarea.setAttribute('data-gramm', 'false')
+        textarea.setAttribute('data-gramm_editor', 'false')
+        textarea.setAttribute('data-enable-grammarly', 'false')
+      }
       if (textarea && /^Win/i.test(navigator.platform)) {
         let composing = false
         let commitTimer: ReturnType<typeof setTimeout> | undefined

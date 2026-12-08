@@ -151,6 +151,7 @@ function inferLogSource(
   const type = asString(record.type) ?? ''
   const payloadType = asString(asRecord(record.payload)?.type) ?? ''
   if (type === 'event_msg' || type === 'response_item' || payloadType) return 'codex'
+  if (agentTypeHint === 'gemini') return 'gemini'
   if (family === 'claude' || type === 'tool_result') return 'claude'
   // pi/omp log entries carry no source/agent marker, so the record-level
   // family can't recover them — fall back to the session's known agent type.

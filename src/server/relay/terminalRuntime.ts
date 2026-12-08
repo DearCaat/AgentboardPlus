@@ -1,9 +1,10 @@
-import { startOwnedTerminal, sshTerminalSessionName } from '../terminal/startOwnedTerminal'
+import { createHash } from 'node:crypto'
+import { startOwnedTerminal } from '../terminal/startOwnedTerminal'
 import type { TerminalSession } from './protocol'
 import { parseTmuxCloseTarget, TMUX_CLOSE_FORMAT } from '../tmuxClose'
 import { Terminal as HeadlessTerminal } from '@xterm/headless'
 import { SerializeAddon } from '@xterm/addon-serialize'
-/** Terminal operations run in the lease worker, outside dashboard and peers. */
+/** Terminal operations run in the lease worker (local) or shared relay pool (remote). */
 import { config } from '../config'
 import { logger } from '../logger'
 import { createTerminalProxy, SshTerminalProxy, TerminalProxyError } from '../terminal'
@@ -18,6 +19,19 @@ export { createTerminalPeerData } from './terminalRuntimeTypes'
 export type { TerminalPeer, TerminalPeerData, TerminalRuntimeOptions } from './terminalRuntimeTypes'
 
 const COMMANDS = new Set(['terminal-attach', 'terminal-detach', 'terminal-input', 'terminal-paste', 'terminal-resize', 'tmux-cancel-copy-mode', 'tmux-check-copy-mode'])
+const DEFAULT_REMOTE_IDLE_TTL_MS = 86_400_000
+const DEFAULT_REMOTE_POOL_MAX = 64
+const REMOTE_HEADLESS_SCROLLBACK = 1000
+
+function readPositiveEnvMs(name: string, fallback: number): number {
+  const value = Number(process.env[name])
+  return Number.isFinite(value) && value > 0 ? value : fallback
+}
+
+export function sshPoolSessionName(base: string, sessionId: string, sequence: number): string {
+  const digest = createHash('sha256').update(sessionId).digest('hex').slice(0, 10)
+  return `${base}-ws-${digest}-${sequence}`
+}
 
 interface RemoteScreen {
   terminal: HeadlessTerminal
@@ -26,24 +40,42 @@ interface RemoteScreen {
 }
 
 interface OpenRemoteTerminal {
+  key: string
   identity: TerminalIdentity
   proxy: ITerminalProxy
   screen: RemoteScreen
   started: Promise<void>
+  subscribers: Set<TerminalPeer>
+  idleSince: number | null
+  disposed: boolean
 }
 
 export class TerminalRuntime {
   private readonly clipboard: NonNullable<TerminalRuntimeOptions['clipboard']>
-  private readonly remoteTerminals = new WeakMap<TerminalPeer, Map<string, OpenRemoteTerminal>>()
-  private readonly retiringRemote = new WeakMap<TerminalPeer, Promise<void>>()
+  private readonly remotePool = new Map<string, OpenRemoteTerminal>()
+  private readonly peerRemote = new WeakMap<TerminalPeer, OpenRemoteTerminal>()
+  private readonly retiringPool = new Map<string, Promise<void>>()
   private readonly pendingCopyMode = new WeakMap<TerminalPeer, Promise<void>>()
+  private readonly remoteIdleTtlMs: number
+  private readonly remoteLimit: number
+  private readonly idleSweepTimer: ReturnType<typeof setInterval> | null
+  private remotePoolSeq = 0
 
   constructor(private readonly options: TerminalRuntimeOptions) {
     this.clipboard = options.clipboard ?? { start: (peer, session) => startRelayClipboard(peer, session, options.getSession), stop: stopRelayClipboard, arm: armRelayClipboard }
+    this.remoteIdleTtlMs = options.remoteIdleTtlMs ?? readPositiveEnvMs('AGENTBOARD_REMOTE_IDLE_TTL_MS', DEFAULT_REMOTE_IDLE_TTL_MS)
+    this.remoteLimit = options.remoteLimit ?? readPositiveEnvMs('AGENTBOARD_REMOTE_POOL_MAX', DEFAULT_REMOTE_POOL_MAX)
+    const sweepEvery = Math.min(60_000, Math.max(25, Math.floor(this.remoteIdleTtlMs / 4)))
+    this.idleSweepTimer = setInterval(() => this.sweepIdleRemotes(), sweepEvery)
+    this.idleSweepTimer.unref?.()
   }
 
   /** The capability handshake owns transport establishment; PTY starts lazily. */
   open(_peer: TerminalPeer): void {}
+
+  getRemotePoolSize(): number {
+    return this.remotePool.size
+  }
 
   handle(peer: TerminalPeer, message: TerminalMessage): boolean {
     if (!COMMANDS.has(message.type)) return false
@@ -103,14 +135,29 @@ export class TerminalRuntime {
         }
       })
     } else if (message.type === 'terminal-resize' && this.dimensions(message.cols, message.rows)) {
-      const remote = this.remoteTerminals.get(peer)?.get(session.id)
-      if (remote) this.resizeRemote(remote, message)
+      const remote = this.peerRemote.get(peer)
+      if (remote && remote.identity.sessionId === session.id) this.resizeRemote(remote, message)
       else peer.data.terminal?.resize(message.cols, message.rows)
     }
     return true
   }
 
-  /** Invalidate all in-flight work while preserving the observer for reconnect. */
+  private unsubscribeRemote(peer: TerminalPeer): void {
+    const remote = this.peerRemote.get(peer)
+    if (remote) {
+      this.peerRemote.delete(peer)
+      remote.subscribers.delete(peer)
+      if (remote.subscribers.size === 0 && !remote.disposed) {
+        remote.idleSince = performance.now()
+      }
+    }
+    if (peer.data.terminalHost) {
+      peer.data.terminal = null
+      peer.data.terminalHost = null
+    }
+  }
+
+  /** Invalidate all in-flight work on this peer without tearing down shared remote SSH channels. */
   suspend(peer: TerminalPeer): void {
     peer.data.terminalAttachSeq++
     peer.data.inputReady = false
@@ -119,7 +166,11 @@ export class TerminalRuntime {
     peer.data.attachedIdentity = null
     this.clipboard.stop(peer)
     this.pendingCopyMode.delete(peer)
-    this.releaseSize(peer, peer.data.terminal)
+    if (peer.data.terminalHost || this.peerRemote.has(peer)) {
+      this.unsubscribeRemote(peer)
+    } else {
+      this.releaseSize(peer, peer.data.terminal)
+    }
   }
 
   private releaseSize(peer: TerminalPeer, terminal: ITerminalProxy | null): void {
@@ -147,22 +198,63 @@ export class TerminalRuntime {
     else run()
   }
 
+  /** Dispose a single peer's private observer; shared remote SSH channels stay warm in the global pool. */
   async dispose(peer: TerminalPeer): Promise<void> {
     this.suspend(peer)
-    const terminals = new Set<ITerminalProxy>()
-    for (const remote of this.remoteTerminals.get(peer)?.values() ?? []) {
-      remote.screen.acceptsOutput = false
-      remote.screen.terminal.dispose()
-      terminals.add(remote.proxy)
-    }
-    if (peer.data.terminal) terminals.add(peer.data.terminal)
-    this.remoteTerminals.delete(peer)
+    const local = peer.data.terminal
     peer.data.terminal = null
     peer.data.terminalHost = null
-    await Promise.allSettled([
-      this.retiringRemote.get(peer),
-      ...[...terminals].map(terminal => terminal.dispose()),
-    ])
+    if (local) {
+      await Promise.allSettled([local.dispose()])
+    }
+  }
+
+  /** Tear down the entire runtime and every shared remote SSH channel (used on service shutdown). */
+  async shutdown(): Promise<void> {
+    if (this.idleSweepTimer !== null) clearInterval(this.idleSweepTimer)
+    const tasks: Promise<void>[] = []
+    for (const remote of Array.from(this.remotePool.values())) {
+      tasks.push(this.retireRemoteEntry(remote))
+    }
+    tasks.push(...this.retiringPool.values())
+    await Promise.allSettled(tasks)
+  }
+
+  sweepIdleRemotes(now = performance.now()): void {
+    for (const remote of Array.from(this.remotePool.values())) {
+      if (remote.subscribers.size === 0 && remote.idleSince !== null && now - remote.idleSince >= this.remoteIdleTtlMs) {
+        void this.retireRemoteEntry(remote)
+      }
+    }
+  }
+
+  private retireRemoteEntry(remote: OpenRemoteTerminal, notifyReason?: string): Promise<void> {
+    if (remote.disposed) {
+      return this.retiringPool.get(remote.key) ?? Promise.resolve()
+    }
+    remote.disposed = true
+    if (this.remotePool.get(remote.key) === remote) {
+      this.remotePool.delete(remote.key)
+    }
+    remote.screen.acceptsOutput = false
+    remote.screen.terminal.dispose()
+    for (const subscriber of Array.from(remote.subscribers)) {
+      this.peerRemote.delete(subscriber)
+      remote.subscribers.delete(subscriber)
+      if (subscriber.data.terminal === remote.proxy) {
+        subscriber.data.terminal = null
+        subscriber.data.terminalHost = null
+        this.suspend(subscriber)
+        if (notifyReason) this.invalid(subscriber, remote.identity.sessionId, notifyReason)
+      }
+    }
+    const task = Promise.resolve(remote.proxy.dispose())
+      .catch(() => {})
+      .finally(() => {
+        if (this.retiringPool.get(remote.key) === task) this.retiringPool.delete(remote.key)
+      })
+    this.retiringPool.set(remote.key, task)
+    return task
   }
 
   private current(peer: TerminalPeer, sequence: number): boolean {
@@ -174,8 +266,12 @@ export class TerminalRuntime {
     const latest = this.options.getSession(sessionId)
     if (matchesTerminalIdentity(peer.data.attachedIdentity, latest) && !(latest?.remote && !config.remoteAllowAttach)) return true
     if (peer.data.attachedIdentity !== null) {
+      const staleRemote = this.peerRemote.get(peer)
       this.suspend(peer)
       this.invalid(peer, sessionId, 'TerminalSession changed; attach again')
+      if (staleRemote && !matchesTerminalIdentity(staleRemote.identity, latest)) {
+        void this.retireRemoteEntry(staleRemote, 'TerminalSession changed; attach again')
+      }
     }
     return false
   }
@@ -184,82 +280,102 @@ export class TerminalRuntime {
     return typeof cols === 'number' && typeof rows === 'number' && Number.isInteger(cols) && Number.isInteger(rows) && cols > 0 && rows > 0 && cols <= 1000 && rows <= 1000
   }
 
-  private makeProxy(peer: TerminalPeer, session: TerminalSession, screen?: RemoteScreen): ITerminalProxy {
-    const host = session.remote ? session.host : undefined
+  private makeLocalProxy(peer: TerminalPeer): ITerminalProxy {
     const options: TerminalProxyOptions = {
       connectionId: peer.data.connectionId,
-      sessionName: host
-        ? sshTerminalSessionName(config.tmuxSession, peer.data.connectionId, peer.data.terminalAttachSeq)
-        : `${config.tmuxSession}-ws-${peer.data.connectionId}`,
-      baseSession: host ? '' : config.tmuxSession,
+      sessionName: `${config.tmuxSession}-ws-${peer.data.connectionId}`,
+      baseSession: config.tmuxSession,
       monitorTargets: config.terminalMonitorTargets,
       initialSizeParticipation: false,
       onGroupedSessionCreated: this.options.onGroupedSessionCreated,
-      ...(host ? { host, sshOptions: remoteSshOptions(host), commandTimeoutMs: config.remoteTimeoutMs, isolateRemoteWindow: true } : {}),
       onData: data => {
-        const publish = () => {
-          if (peer.data.terminal !== terminal || !peer.data.currentSessionId) return
-          if (!this.identityCurrent(peer, peer.data.currentSessionId)) return
-          sendTerminal(peer, { type: 'terminal-output', sessionId: peer.data.currentSessionId, data })
-        }
-        if (!screen) publish()
-        else if (screen.acceptsOutput) screen.terminal.write(data, publish)
+        if (peer.data.terminal !== terminal || !peer.data.currentSessionId) return
+        if (!this.identityCurrent(peer, peer.data.currentSessionId)) return
+        sendTerminal(peer, { type: 'terminal-output', sessionId: peer.data.currentSessionId, data })
       },
       onExit: () => {
-        const active = peer.data.terminal === terminal
-        const remote = this.remoteTerminals.get(peer)?.get(session.id)
-        if (!active && remote?.proxy !== terminal) return
+        if (peer.data.terminal !== terminal) return
         const sessionId = peer.data.currentSessionId
-        if (active) this.suspend(peer)
-        this.forgetProxy(peer, terminal, remote?.proxy === terminal ? remote : undefined)
+        this.suspend(peer)
+        this.forgetLocalProxy(peer, terminal)
         void terminal.dispose().catch(() => {})
-        if (active) this.error(peer, sessionId, new Error(host ? 'SSH tmux client exited' : 'tmux client exited'), 'ERR_TMUX_ATTACH_FAILED')
+        this.error(peer, sessionId, new Error('tmux client exited'), 'ERR_TMUX_ATTACH_FAILED')
       },
     }
-    const terminal = this.options.createProxy?.(options) ?? (host ? new SshTerminalProxy(options) : createTerminalProxy(options))
+    const terminal = this.options.createProxy?.(options) ?? createTerminalProxy(options)
     return terminal
   }
 
-  private forgetProxy(peer: TerminalPeer, terminal: ITerminalProxy, remote?: OpenRemoteTerminal): void {
-    const cached = this.remoteTerminals.get(peer)
-    if (remote && cached?.get(remote.identity.sessionId) === remote) {
-      cached.delete(remote.identity.sessionId)
-      remote.screen.acceptsOutput = false
-      remote.screen.terminal.dispose()
+  private makeRemoteProxy(
+    session: TerminalSession,
+    screen: RemoteScreen,
+    getEntry: () => OpenRemoteTerminal | undefined,
+  ): ITerminalProxy {
+    const host = session.host!
+    const seq = ++this.remotePoolSeq
+    const sessionName = sshPoolSessionName(config.tmuxSession, session.id, seq)
+    const options: TerminalProxyOptions = {
+      connectionId: sessionName,
+      sessionName,
+      baseSession: '',
+      monitorTargets: config.terminalMonitorTargets,
+      // Participate in window sizing natively via PTY SIGWINCH so warm attaches
+      // never spawn remote `tmux refresh-client -f` SSH commands.
+      initialSizeParticipation: true,
+      onGroupedSessionCreated: this.options.onGroupedSessionCreated,
+      host,
+      sshOptions: remoteSshOptions(host, undefined, 'pty'),
+      controlSshOptions: remoteSshOptions(host, undefined, 'control'),
+      commandTimeoutMs: config.remoteTimeoutMs,
+      isolateRemoteWindow: true,
+      onData: data => {
+        const entry = getEntry()
+        if (!entry || entry.disposed || !screen.acceptsOutput) return
+        screen.terminal.write(data, () => {
+          if (entry.disposed) return
+          for (const subscriber of Array.from(entry.subscribers)) {
+            if (subscriber.data.terminal !== terminal || subscriber.data.currentSessionId !== entry.identity.sessionId) continue
+            if (!this.identityCurrent(subscriber, entry.identity.sessionId)) continue
+            sendTerminal(subscriber, { type: 'terminal-output', sessionId: entry.identity.sessionId, data })
+          }
+        })
+      },
+      onExit: () => {
+        const entry = getEntry()
+        if (!entry || entry.disposed) return
+        const activeSubscribers = [...entry.subscribers].filter(sub => sub.data.terminal === terminal)
+        void this.retireRemoteEntry(entry)
+        for (const subscriber of activeSubscribers) {
+          this.error(subscriber, entry.identity.sessionId, new Error('SSH tmux client exited'), 'ERR_TMUX_ATTACH_FAILED')
+        }
+      },
     }
+    const terminal = this.options.createProxy?.(options) ?? new SshTerminalProxy(options)
+    return terminal
+  }
+
+  private forgetLocalProxy(peer: TerminalPeer, terminal: ITerminalProxy): void {
     if (peer.data.terminal === terminal) {
       peer.data.terminal = null
       peer.data.terminalHost = null
     }
   }
 
-  /** Retire channels whose windows have disappeared or changed identity. */
-  reconcileSessions(peer: TerminalPeer): void {
-    for (const remote of this.remoteTerminals.get(peer)?.values() ?? []) {
+  /** Retire pooled channels whose remote windows disappeared or changed identity. */
+  reconcileSessions(peer?: TerminalPeer): void {
+    for (const remote of Array.from(this.remotePool.values())) {
       const latest = this.options.getSession(remote.identity.sessionId)
-      if (matchesTerminalIdentity(remote.identity, latest)) continue
-      if (peer.data.terminal === remote.proxy) {
-        this.suspend(peer)
-        this.invalid(peer, remote.identity.sessionId, 'TerminalSession changed; attach again')
-      }
-      this.forgetProxy(peer, remote.proxy, remote)
-      void remote.proxy.dispose().catch(() => {})
+      if (matchesTerminalIdentity(remote.identity, latest) && !(latest?.remote && !config.remoteAllowAttach)) continue
+      void this.retireRemoteEntry(remote, 'TerminalSession changed; attach again')
+    }
+    if (peer?.data.attachedIdentity && !peer.data.attachedIdentity.remote) {
+      this.identityCurrent(peer, peer.data.attachedIdentity.sessionId)
     }
   }
 
-  private async selectProxy(peer: TerminalPeer, terminal: ITerminalProxy): Promise<void> {
-    const previous = peer.data.terminal
-    if (!previous || previous === terminal) return
-    const previousHost = peer.data.terminalHost
-    peer.data.terminal = null
-    peer.data.terminalHost = null
-    if (previousHost) this.releaseSize(peer, previous)
-    else await previous.dispose()
-  }
-
-  private async openRemoteTerminal(peer: TerminalPeer, session: TerminalSession, remote: OpenRemoteTerminal): Promise<void> {
+  private async openRemoteTerminal(session: TerminalSession, remote: OpenRemoteTerminal): Promise<void> {
     const { proxy, identity } = remote
-    const ownsTerminal = () => this.remoteTerminals.get(peer)?.get(session.id) === remote
+    const ownsTerminal = () => !remote.disposed && this.remotePool.get(session.id) === remote
     if (!ownsTerminal()) return
     if (session.boardGrantId) {
       const live = await runTerminalTmux(['display-message', '-p', '-t', identity.target, TMUX_CLOSE_FORMAT], session.host)
@@ -294,73 +410,96 @@ export class TerminalRuntime {
     sequence: number,
     started: number,
   ): Promise<void> {
-    let cached = this.remoteTerminals.get(peer)
-    if (!cached) {
-      cached = new Map()
-      this.remoteTerminals.set(peer, cached)
+    if (peer.data.terminalHost || this.peerRemote.has(peer)) {
+      this.unsubscribeRemote(peer)
+    } else if (peer.data.terminal) {
+      const local = peer.data.terminal
+      peer.data.terminal = null
+      await local.dispose()
+      if (!this.current(peer, sequence)) return
     }
-    if (this.options.singleRemote) {
-      const previous = cached.values().next().value
-      if (previous && !matchesTerminalIdentity(previous.identity, session)) {
-        this.forgetProxy(peer, previous.proxy, previous)
-        this.retiringRemote.set(peer, previous.proxy.dispose().catch(() => {}))
-      }
-      const retiring = this.retiringRemote.get(peer)
-      if (retiring) {
-        await retiring
-        if (this.retiringRemote.get(peer) === retiring) this.retiringRemote.delete(peer)
+
+    this.sweepIdleRemotes()
+
+    const inflightRetire = this.retiringPool.get(session.id)
+    if (inflightRetire) {
+      await inflightRetire
+      if (!this.current(peer, sequence)) return
+    }
+
+    let remote = this.remotePool.get(session.id)
+    if (remote && (remote.disposed || !matchesTerminalIdentity(remote.identity, session))) {
+      await this.retireRemoteEntry(remote)
+      if (!this.current(peer, sequence)) return
+      remote = this.remotePool.get(session.id)
+    }
+
+    if (!remote && this.remoteLimit > 0 && this.remotePool.size >= this.remoteLimit) {
+      const oldestIdle = [...this.remotePool.values()]
+        .filter(entry => entry.subscribers.size === 0)
+        .sort((a, b) => (a.idleSince ?? 0) - (b.idleSince ?? 0))[0]
+      if (oldestIdle) {
+        await this.retireRemoteEntry(oldestIdle)
         if (!this.current(peer, sequence)) return
+        remote = this.remotePool.get(session.id)
       }
     }
-    let remote = cached.get(session.id)
-    if (remote && !matchesTerminalIdentity(remote.identity, session)) {
-      this.forgetProxy(peer, remote.proxy, remote)
-      void remote.proxy.dispose().catch(() => {})
-      remote = undefined
-    }
+
     const reused = remote?.screen.acceptsOutput === true && remote.proxy.isReady()
     if (!remote) {
-      const terminal = new HeadlessTerminal({ allowProposedApi: true, scrollback: 0, logLevel: 'off' })
-      const screen = { terminal, serializer: new SerializeAddon(), acceptsOutput: false }
+      const terminal = new HeadlessTerminal({ allowProposedApi: true, scrollback: REMOTE_HEADLESS_SCROLLBACK, logLevel: 'off' })
+      const screen: RemoteScreen = { terminal, serializer: new SerializeAddon(), acceptsOutput: false }
       terminal.loadAddon(screen.serializer)
-      const proxy = this.makeProxy(peer, session, screen)
-      const started: Promise<void> = Promise.resolve().then(() => this.openRemoteTerminal(peer, session, opened)).catch(error => {
-        this.forgetProxy(peer, proxy, opened)
-        void proxy.dispose().catch(() => {})
+      let opened!: OpenRemoteTerminal
+      const proxy = this.makeRemoteProxy(session, screen, () => opened)
+      const startup: Promise<void> = Promise.resolve().then(() => this.openRemoteTerminal(session, opened)).catch(error => {
+        void this.retireRemoteEntry(opened)
         throw error
       })
-      const opened: OpenRemoteTerminal = { identity: terminalIdentity(session), proxy, screen, started }
-      cached.set(session.id, opened)
+      opened = {
+        key: session.id,
+        identity: terminalIdentity(session),
+        proxy,
+        screen,
+        started: startup,
+        subscribers: new Set(),
+        idleSince: performance.now(),
+        disposed: false,
+      }
+      this.remotePool.set(session.id, opened)
       if (this.dimensions(message.cols, message.rows)) {
         terminal.resize(message.cols!, message.rows!)
         proxy.resize(message.cols!, message.rows!)
       }
-      // A newer switch can supersede this waiter before it starts awaiting.
+      // A newer switch can supersede this waiter while cold start finishes for the pool.
       void opened.started.catch(() => {})
       remote = opened
+    } else {
+      // Refresh LRU order in the pool
+      this.remotePool.delete(session.id)
+      this.remotePool.set(session.id, remote)
     }
-    const { proxy, identity, screen } = remote
-    await this.selectProxy(peer, proxy)
-    if (!this.current(peer, sequence)) return
-    peer.data.terminal = proxy
-    peer.data.terminalHost = session.host ?? null
+
     await remote.started
-    if (!this.current(peer, sequence) || cached.get(session.id) !== remote) return
+    if (!this.current(peer, sequence) || remote.disposed || this.remotePool.get(session.id) !== remote) return
+
+    // Resize via local PTY master fd (native SSH window-change / SIGWINCH, 0 SSH subprocesses).
     this.resizeRemote(remote, message)
-    // Updating the remote client's sizing can redraw the screen, but the
-    // current PTY can already accept input and display its latest output.
-    void proxy.setSizeParticipation?.(true).catch(error => {
-      logger.warn('terminal_foreground_size_failed', { connectionId: peer.data.connectionId, error: String(error) })
-    })
+
     // Queue the snapshot behind already received PTY writes. Subsequent writes
     // publish only after parsing, so they follow the snapshot on the wire.
-    screen.terminal.write('', () => {
-      if (!this.current(peer, sequence) || cached.get(session.id) !== remote) return
-      if (!matchesTerminalIdentity(identity, this.options.getSession(session.id))) {
+    remote.screen.terminal.write('', () => {
+      if (!this.current(peer, sequence) || remote.disposed || this.remotePool.get(session.id) !== remote) return
+      if (!matchesTerminalIdentity(remote.identity, this.options.getSession(session.id))) {
         this.reconcileSessions(peer)
         return
       }
-      this.bind(peer, identity, identity.target, screen.serializer.serialize())
+      peer.data.terminal = remote.proxy
+      peer.data.terminalHost = session.host ?? null
+      this.peerRemote.set(peer, remote)
+      remote.subscribers.add(peer)
+      remote.idleSince = null
+      this.bind(peer, remote.identity, remote.identity.target, remote.screen.serializer.serialize())
       this.ready(peer, session, started, reused)
     })
   }
@@ -391,17 +530,15 @@ export class TerminalRuntime {
       await this.attachRemote(peer, session, message, sequence, started)
       return
     }
-    if (peer.data.terminalHost) {
-      this.releaseSize(peer, peer.data.terminal)
-      peer.data.terminal = null
-      peer.data.terminalHost = null
+    if (peer.data.terminalHost || this.peerRemote.has(peer)) {
+      this.unsubscribeRemote(peer)
     }
-    const local = peer.data.terminal ?? this.makeProxy(peer, session)
+    const local = peer.data.terminal ?? this.makeLocalProxy(peer)
     peer.data.terminal = local
     const terminal = await startOwnedTerminal(local, {
       owns: () => peer.data.terminal === local,
       current: () => this.current(peer, sequence),
-      release: () => this.forgetProxy(peer, local),
+      release: () => this.forgetLocalProxy(peer, local),
     })
     if (!terminal || !this.current(peer, sequence)) return
     if (this.dimensions(cols, rows)) terminal.resize(cols!, rows!)

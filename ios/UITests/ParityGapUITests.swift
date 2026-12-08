@@ -75,15 +75,20 @@ final class ParityGapUITests: XCTestCase {
     }
     private func select(_ id: String, in app: XCUIApplication) {
         let toggle = app.switches[id]
-        let list = app.collectionViews.firstMatch
+        // The filter sheet sits above the session list, which keeps its own list
+        // and "Find a session" field in the tree. Measure against the sheet's list
+        // and its bottom search field; the board's top field never overlays it.
+        let search = app.searchFields["Find projects or hosts"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5), app.debugDescription)
+        let list = app.collectionViews.allElementsBoundByIndex.last!
         // A switch behind the bottom search field can report hittable on iOS 26.5.
         // Scroll until the whole target is above that overlay before tapping.
+        // A tap there focuses the search field and raises the keyboard over the list.
         // The navigation bar overlays the top of the list in the same way.
         // A tap that lands on an overlay changes nothing, so check the value and
         // tap again only while the switch is still off.
         for _ in 0..<2 {
             for _ in 0..<12 {
-                let search = app.searchFields.firstMatch
                 let bottom = search.exists && search.frame.midY > app.frame.midY ? min(list.frame.maxY, search.frame.minY) : list.frame.maxY
                 let top = max(list.frame.minY, app.navigationBars.allElementsBoundByIndex.last?.frame.maxY ?? list.frame.minY)
                 if toggle.exists && toggle.isHittable && toggle.frame.minY >= top && toggle.frame.maxY < bottom { break }
@@ -120,6 +125,21 @@ final class ParityGapUITests: XCTestCase {
         return settings
     }
 
+    /// The manual order the fixture has stored, read without an XCTest wait
+    /// so it can run inside a polling condition.
+    private func storedManualOrder() -> [String]? {
+        let finished = DispatchSemaphore(value: 0)
+        var order: [String]?
+        URLSession.shared.dataTask(with: URL(string: base + "/api/settings/synced")!) { data, _, _ in
+            if let data, let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                order = (decoded["settings"] as? [String: Any])?["manualSessionOrder"] as? [String]
+            }
+            finished.signal()
+        }.resume()
+        _ = finished.wait(timeout: .now() + 5)
+        return order
+    }
+
     func testManualReorderUsesNativeDragAndPersistsAfterRelaunch() {
         let app = launch("reorder")
         let first = app.buttons["session-alpha-local"]
@@ -127,36 +147,9 @@ final class ParityGapUITests: XCTestCase {
         XCTAssertTrue(first.waitForExistence(timeout: 5))
         reveal(second, in: app)
         XCTAssertLessThan(first.frame.midY, second.frame.midY)
-        app.buttons["Edit"].tap()
-        let handles = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Reorder"))
-        let destination = handles.element(boundBy: 0)
-        let source = handles.element(boundBy: 1)
-        reveal(source, in: app)
-        XCTAssertTrue(source.waitForExistence(timeout: 5))
-        XCTAssertTrue(destination.isHittable, "Both reorder handles must be reachable for this drag: " + app.debugDescription)
-        // Cross the first row's midpoint and let UIKit settle the insertion before release.
-        // A center-to-center drop can stop exactly on the unchanged-order threshold.
-        // At accessibility text sizes the first row is partly under the
-        // navigation bar after revealing the second handle. Keep the drop above
-        // its midpoint but inside the list's visible content.
-        let top = app.navigationBars["Sessions"].frame.maxY + 12
-        let targetY = max(top, destination.frame.midY - first.frame.height * 0.25)
-        XCTAssertLessThan(targetY, destination.frame.midY)
-        let target = app.coordinate(withNormalizedOffset: .zero)
-            .withOffset(.init(dx: destination.frame.midX - app.frame.minX, dy: targetY - app.frame.minY))
-        let remoteHandle = handles.matching(NSPredicate(format: "label CONTAINS %@", "Alpha remote")).firstMatch
-        let localHandle = handles.matching(NSPredicate(format: "label CONTAINS %@", "Alpha local")).firstMatch
-        let remoteFirst = { remoteHandle.exists && localHandle.exists && remoteHandle.frame.midY < localHandle.frame.midY }
-        let drag = {
-            remoteHandle.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5))
-                .press(forDuration: 1, thenDragTo: target, withVelocity: .slow, thenHoldForDuration: 0.5)
-        }
-        drag()
-        // A starved runner can deliver the synthesized drag without moving the
-        // row. Check the edit list before leaving it. The drag follows the remote
-        // row, so repeating it after a late move leaves that row first.
-        if !waitUntil(timeout: 5, remoteFirst) { drag() }
-        XCTAssertTrue(waitUntil(timeout: 5, remoteFirst), "The native drag did not move the row: " + app.debugDescription)
+        let reorder = SessionReorder(app: app, moving: "Alpha remote", anchor: "Alpha local")
+        let (moved, problem) = reorder.moveAboveAnchor { self.storedManualOrder() == ["alpha-remote-agent", "alpha-local-agent"] }
+        XCTAssertTrue(moved, problem + ": " + app.debugDescription)
         app.buttons["Done"].tap()
         XCTAssertTrue(waitUntil(timeout: 5) { second.exists && first.exists && second.frame.midY < first.frame.midY })
         capture("manual-reordered")
@@ -212,20 +205,46 @@ final class ParityGapUITests: XCTestCase {
         capture("approval-restored")
     }
 
+    /// The session menu's popup is the only collection view on the terminal
+    /// screen. Wait for it before asserting what it omits: an absent item
+    /// proves nothing while the popup is still being presented. Tap the
+    /// anchor again only while no popup exists.
+    private func openSessionActions(in app: XCUIApplication) {
+        let popup = app.collectionViews.firstMatch
+        for _ in 0..<3 {
+            if popup.exists { return }
+            app.buttons["Session actions"].tap()
+            if popup.waitForExistence(timeout: 10) { return }
+        }
+        XCTFail("Session actions menu did not open\n" + app.debugDescription)
+    }
+    /// A tap outside the popup can reach the app and leave the menu open; the
+    /// anchor then stays hidden from accessibility. Wait for the popup to
+    /// close, and tap outside again only while it is still open.
+    private func dismissSessionActions(in app: XCUIApplication) {
+        let popup = app.collectionViews.firstMatch
+        for _ in 0..<3 {
+            if !popup.exists { return }
+            // At maximum text size the open native menu covers its toolbar anchor.
+            // Dismiss through the visible terminal area below the menu.
+            app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.75)).tap()
+            if popup.waitForNonExistence(timeout: 5) { return }
+        }
+        XCTFail("Session actions menu did not close\n" + app.debugDescription)
+    }
+
     func testRemoteManagementTracksServerCapabilityAndSessionOwnership() {
         let app = launch("remote")
         open("Alpha remote", in: app)
-        app.buttons["Session actions"].tap()
+        openSessionActions(in: app)
         XCTAssertFalse(app.buttons["Rename session"].exists)
         XCTAssertFalse(app.buttons["Duplicate session"].exists)
         XCTAssertFalse(app.buttons["End session"].exists)
         XCTAssertFalse(app.buttons["Hibernate session"].exists)
         capture("remote-control-disabled")
-        // At maximum text size the open native menu covers its toolbar anchor.
-        // Dismiss through the visible terminal area below the menu.
-        app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.75)).tap()
+        dismissSessionActions(in: app)
         fixture("control", body: ["allowed": true])
-        app.buttons["Session actions"].tap()
+        openSessionActions(in: app)
         reveal(app.buttons["Duplicate session"], in: app)
         XCTAssertTrue(app.buttons["Duplicate session"].isHittable)
         reveal(app.buttons["Rename session"], in: app)
@@ -237,7 +256,7 @@ final class ParityGapUITests: XCTestCase {
         app.terminate(); app.launch()
         XCTAssertTrue(app.waitForBoardConnection(timeout: 10))
         open("External remote", in: app)
-        app.buttons["Session actions"].tap()
+        openSessionActions(in: app)
         XCTAssertFalse(app.buttons["Rename session"].exists)
         XCTAssertFalse(app.buttons["Duplicate session"].exists)
         XCTAssertFalse(app.buttons["End session"].exists)

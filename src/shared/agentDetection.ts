@@ -72,7 +72,7 @@ function unwrapBashLoginWrapper(command: string): string | null {
   return unquoteShellString(rest)
 }
 
-export type AgentFamily = 'claude' | 'codex' | 'pi' | 'devin' | 'grok' | 'omp' | 'antigravity'
+export type AgentFamily = 'claude' | 'codex' | 'pi' | 'devin' | 'grok' | 'omp' | 'antigravity' | 'gemini'
 
 /** Collapse agent variants onto the log family they write to (claude-rp -> claude). */
 export function agentFamily(agentType: AgentType | null | undefined): AgentFamily | null {
@@ -97,6 +97,7 @@ function agentTypeFromBaseName(baseName: string): AgentType | undefined {
   if (baseName === 'grok' || baseName.startsWith('grok-')) return 'grok'
   if (baseName === 'agy') return 'antigravity'
   if (baseName === 'omp') return 'omp'
+  if (baseName === 'cpa-gemini') return 'gemini'
   return undefined
 }
 

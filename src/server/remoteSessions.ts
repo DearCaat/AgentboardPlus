@@ -6,7 +6,7 @@ import { remoteTmuxIdentity } from './tmuxClose'
 import { applyRemoteHarnessMetadata, remoteHarnessProbeCommand } from './remoteHarnessMetadata'
 import { logger } from './logger'
 import { shellQuote } from './shellQuote'
-import { remoteSshOptions, splitSshOptions } from './sshOptions'
+import { remoteSshOptions, resetRemoteSshControlMaster, splitSshOptions } from './sshOptions'
 import {
   buildTmuxFormat,
   splitTmuxFields,
@@ -41,6 +41,7 @@ const TMUX_LIST_FORMAT = buildTmuxFormat([
   '#{session_created}',
   '#{pane_current_command}',
   '#{pane_pid}',
+  '#{session_attached}',
 ])
 const PANE_DIMENSIONS_FORMAT = buildTmuxFormat([
   '#{pane_width}',
@@ -59,11 +60,15 @@ interface RemoteHostSnapshot extends RemoteHostCatalog {
   host: string
   ok: boolean
   error?: string
+  sshError?: boolean
+  detachedWsSessions?: Set<string>
 }
 
 interface RemoteHostState {
   latest?: RemoteHostSnapshot
   lastSuccessful?: RemoteHostCatalog
+  consecutiveSshErrors?: number
+  detachedWsSessions?: Set<string>
 }
 
 export interface RemoteSessionPollerOptions {
@@ -74,6 +79,8 @@ export interface RemoteSessionPollerOptions {
   sshOptions?: string
   tmuxSessionPrefix: string
   discoverPrefixes: string[]
+  sshResetThreshold?: number
+  orphanMinAgeSeconds?: number
   onUpdate?: (hosts: HostStatus[]) => void
   loadSnapshot?: (host: string) => RemoteHostCatalog | undefined
   saveSnapshot?: (host: string, snapshot: RemoteHostCatalog) => void
@@ -88,6 +95,8 @@ export class RemoteSessionPoller {
   private readonly sshOptions: string[]
   private readonly tmuxSessionPrefix: string
   private readonly discoverPrefixes: string[]
+  private readonly sshResetThreshold: number
+  private readonly orphanMinAgeSeconds: number
   private readonly onUpdate?: (hosts: HostStatus[]) => void
   private readonly saveSnapshot?: RemoteSessionPollerOptions['saveSnapshot']
   private readonly boundCodexId: RemoteSessionPollerOptions['boundCodexId']
@@ -104,6 +113,8 @@ export class RemoteSessionPoller {
     this.sshOptions = splitSshOptions(options.sshOptions ?? '')
     this.tmuxSessionPrefix = options.tmuxSessionPrefix
     this.discoverPrefixes = options.discoverPrefixes
+    this.sshResetThreshold = options.sshResetThreshold ?? 2
+    this.orphanMinAgeSeconds = options.orphanMinAgeSeconds ?? 15
     this.onUpdate = options.onUpdate
     this.saveSnapshot = options.saveSnapshot
     this.boundCodexId = options.boundCodexId
@@ -133,8 +144,19 @@ export class RemoteSessionPoller {
 
   private async pollOne(host: string): Promise<void> {
     try {
-      const snapshot = await pollHost(host, remoteSshOptions(host, this.sshOptions), this.timeoutMs, this.tmuxSessionPrefix, this.discoverPrefixes, this.boundCodexId, this.hostStates.get(host)?.lastSuccessful?.sessions)
-      this.recordSnapshot(snapshot)
+      const prev = this.hostStates.get(host)
+      const snapshot = await pollHost(
+        host,
+        remoteSshOptions(host, this.sshOptions, 'control'),
+        this.timeoutMs,
+        this.tmuxSessionPrefix,
+        this.discoverPrefixes,
+        this.boundCodexId,
+        prev?.lastSuccessful?.sessions,
+        prev?.detachedWsSessions,
+        this.orphanMinAgeSeconds,
+      )
+      await this.recordSnapshotAndHeal(snapshot)
       this.onUpdate?.(this.getHostStatuses())
     } catch {
       // The scheduled poll reports the host state on its next pass.
@@ -184,7 +206,7 @@ export class RemoteSessionPoller {
     return this.hostStates.get(host)?.lastSuccessful?.updatedAt ?? 0
   }
 
-  private recordSnapshot(snapshot: RemoteHostSnapshot): void {
+  private async recordSnapshotAndHeal(snapshot: RemoteHostSnapshot): Promise<void> {
     const previous = this.hostStates.get(snapshot.host)
     if (previous?.latest && previous.latest.updatedAt > snapshot.updatedAt) return
     if (snapshot.ok && previous?.lastSuccessful) {
@@ -196,11 +218,27 @@ export class RemoteSessionPoller {
             last.createdAt === session.createdAt) session.lastResponseAt = last.lastResponseAt
       }
     }
+
+    let consecutiveSshErrors = 0
+    let shouldHeal = false
+    if (!snapshot.ok && snapshot.sshError) {
+      consecutiveSshErrors = (previous?.consecutiveSshErrors ?? 0) + 1
+      if (consecutiveSshErrors >= this.sshResetThreshold) {
+        consecutiveSshErrors = 0
+        shouldHeal = true
+      }
+    }
+
     this.hostStates.set(snapshot.host, {
       latest: snapshot,
       lastSuccessful: snapshot.ok ? snapshot : previous?.lastSuccessful,
+      consecutiveSshErrors,
+      detachedWsSessions: snapshot.ok ? snapshot.detachedWsSessions : previous?.detachedWsSessions,
     })
     if (snapshot.ok) this.saveCatalog(snapshot.host, snapshot, previous?.lastSuccessful)
+    if (shouldHeal) {
+      await resetRemoteSshControlMaster(snapshot.host, this.sshOptions)
+    }
   }
 
   private saveCatalog(host: string, catalog: RemoteHostCatalog, previous: RemoteHostCatalog | undefined): void {
@@ -219,24 +257,39 @@ export class RemoteSessionPoller {
     this.inFlight = true
     try {
       const results = await Promise.allSettled(
-        this.hosts.map((host) => pollHost(host, remoteSshOptions(host, this.sshOptions), this.timeoutMs, this.tmuxSessionPrefix, this.discoverPrefixes, this.boundCodexId, this.hostStates.get(host)?.lastSuccessful?.sessions))
+        this.hosts.map((host) => {
+          const prev = this.hostStates.get(host)
+          return pollHost(
+            host,
+            remoteSshOptions(host, this.sshOptions, 'control'),
+            this.timeoutMs,
+            this.tmuxSessionPrefix,
+            this.discoverPrefixes,
+            this.boundCodexId,
+            prev?.lastSuccessful?.sessions,
+            prev?.detachedWsSessions,
+            this.orphanMinAgeSeconds,
+          )
+        })
       )
 
-      results.forEach((result, index) => {
+      for (let index = 0; index < results.length; index++) {
         const host = this.hosts[index]
-        if (!host) return
+        const result = results[index]
+        if (!host || !result) continue
         if (result.status === 'fulfilled') {
-          this.recordSnapshot(result.value)
+          await this.recordSnapshotAndHeal(result.value)
         } else {
-          this.recordSnapshot({
+          await this.recordSnapshotAndHeal({
             host,
             sessions: [],
             ok: false,
+            sshError: true,
             error: result.reason instanceof Error ? result.reason.message : String(result.reason),
             updatedAt: Date.now(),
           })
         }
-      })
+      }
 
       // Clean up stale remote content cache entries
       cleanupRemoteContentCache(this.getSessions())
@@ -250,6 +303,96 @@ export class RemoteSessionPoller {
     } finally {
       this.inFlight = false
     }
+  }
+}
+
+/**
+ * Identify detached (`#{session_attached} == 0`) internal `*-ws-*` temporary view
+ * sessions on a remote host. Never matches user sessions outside `${tmuxSessionPrefix}-ws-*`.
+ */
+function findOrphanWsSessions(
+  output: string,
+  tmuxSessionPrefix: string,
+  previouslyDetached: ReadonlySet<string> = new Set(),
+  nowSeconds = Math.floor(Date.now() / 1000),
+  minAgeSeconds = 15,
+): { orphans: string[]; detached: Set<string> } {
+  const prefix = tmuxSessionPrefix.trim()
+  if (!prefix) return { orphans: [], detached: new Set() }
+  const wsPrefix = `${prefix}-ws-`
+  const detached = new Set<string>()
+  const orphans = new Set<string>()
+
+  for (const line of splitTmuxLines(output)) {
+    const parts = splitTmuxFields(line, 14)
+    if (!parts) continue
+    const sessionName = parts[0]?.trim() ?? ''
+    const sessionCreatedRaw = parts[10]?.trim() ?? ''
+    const sessionAttached = parts[13]?.trim() ?? ''
+
+    if (!sessionName.startsWith(wsPrefix) || sessionName.length <= wsPrefix.length) continue
+    if (!/^[A-Za-z0-9_.-]+$/.test(sessionName)) continue
+    if (sessionAttached !== '0') continue
+
+    detached.add(sessionName)
+    const createdSec = Number.parseInt(sessionCreatedRaw, 10)
+    const oldEnough = Number.isFinite(createdSec) && createdSec > 0 && nowSeconds - createdSec >= minAgeSeconds
+    if (oldEnough || previouslyDetached.has(sessionName)) {
+      orphans.add(sessionName)
+    }
+  }
+
+  return { orphans: [...orphans], detached }
+}
+
+/**
+ * Build a safe remote shell command to reap detached `${tmuxSessionPrefix}-ws-*`
+ * view sessions using exact tmux session matching (`=name`) and an atomic
+ * `#{session_attached} = 0` re-check right before killing.
+ */
+function buildReapOrphanWsCommand(orphans: string[], tmuxSessionPrefix: string): string {
+  const prefix = tmuxSessionPrefix.trim()
+  if (!prefix || orphans.length === 0) return ''
+  const wsPrefix = `${prefix}-ws-`
+  const clauses: string[] = []
+  for (const name of orphans) {
+    if (!name.startsWith(wsPrefix) || name.length <= wsPrefix.length || !/^[A-Za-z0-9_.-]+$/.test(name)) continue
+    const exactTarget = shellQuote(`=${name}`)
+    clauses.push(
+      `{ [ "$(tmux -u display-message -p -t ${exactTarget} '#{session_attached}' 2>/dev/null)" = "0" ] && tmux -u kill-session -t ${exactTarget} 2>/dev/null; } || true;`
+    )
+  }
+  return clauses.join(' ')
+}
+
+async function reapOrphanWsSessions(
+  host: string,
+  sshOptions: string[],
+  timeoutMs: number,
+  tmuxSessionPrefix: string,
+  orphans: string[],
+): Promise<void> {
+  const cmd = buildReapOrphanWsCommand(orphans, tmuxSessionPrefix)
+  if (!cmd) return
+  try {
+    const proc = Bun.spawn(['ssh', ...sshOptions, host, cmd], {
+      stdout: 'ignore',
+      stderr: 'ignore',
+      env: { ...process.env },
+    })
+    const timer = setTimeout(() => {
+      try { proc.kill?.() } catch { /* ignore */ }
+    }, timeoutMs)
+    try {
+      const exitCode = await proc.exited
+      if (exitCode === 0) {
+        logger.info('remote_orphan_ws_sessions_reaped', { host, count: orphans.length, sessions: orphans })
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  } catch (error) {
+    logger.warn('remote_orphan_ws_reap_failed', { host, error: String(error) })
   }
 }
 
@@ -378,7 +521,7 @@ async function captureRemotePaneStatus(
 
   const timeout = setTimeout(() => {
     try {
-      proc.kill()
+      proc.kill?.()
     } catch {
       // ignore
     }
@@ -424,7 +567,7 @@ async function captureRemotePaneStatus(
   if (Object.keys(visibleIds).length) {
     const cmd = remoteHarnessProbeCommand(probeMarker, Object.keys(visibleIds), visibleIds)
     const result = Bun.spawn(['ssh', ...sshOptions, host, cmd], { stdout: 'pipe', stderr: 'ignore' })
-    const timer = setTimeout(() => { try { result.kill() } catch {} }, timeoutMs)
+    const timer = setTimeout(() => { try { result.kill?.() } catch {} }, timeoutMs)
     try {
       const [exit, payload] = await Promise.all([result.exited, new Response(result.stdout).text()])
       const markerIndex = payload.lastIndexOf(probeMarker + '\n')
@@ -449,13 +592,17 @@ async function pollHost(
   discoverPrefixes: string[],
   boundCodexId?: RemoteSessionPollerOptions['boundCodexId'],
   previousSessions: Session[] = [],
+  previousDetachedWsSessions: ReadonlySet<string> = new Set(),
+  orphanMinAgeSeconds = 15,
 ): Promise<RemoteHostSnapshot> {
   const args = ['ssh', ...sshOptions, host, `tmux -u list-windows -a -F ${shellQuote(TMUX_LIST_FORMAT)}`]
   const proc = Bun.spawn(args, { stdout: 'pipe', stderr: 'pipe', env: { ...process.env } })
 
+  let timedOut = false
   const timeout = setTimeout(() => {
+    timedOut = true
     try {
-      proc.kill()
+      proc.kill?.()
     } catch {
       // ignore
     }
@@ -470,14 +617,36 @@ async function pollHost(
   clearTimeout(timeout)
 
   if (exitCode !== 0 && !(exitCode === 1 && isEmptyRemoteTmux(stderr))) {
-    const message = stderr.trim() || `ssh exited with code ${exitCode}`
-    logger.warn('remote_host_poll_failed', { host, message })
+    const message = stderr.trim() || (timedOut ? `ssh timed out after ${timeoutMs}ms` : `ssh exited with code ${exitCode}`)
+    const sshError =
+      timedOut ||
+      exitCode === 255 ||
+      exitCode === null ||
+      /ControlSocket|mux_client|Connection timed out|Broken pipe|Connection reset|kex_exchange/i.test(stderr)
+    logger.warn('remote_host_poll_failed', { host, message, sshError })
     return {
       host,
       sessions: [],
       ok: false,
       error: message,
+      sshError,
       updatedAt: Date.now(),
+    }
+  }
+
+  let detachedWsSessions = new Set<string>()
+  if (exitCode === 0) {
+    const orphanScan = findOrphanWsSessions(
+      stdout,
+      tmuxSessionPrefix,
+      previousDetachedWsSessions,
+      Math.floor(Date.now() / 1000),
+      orphanMinAgeSeconds,
+    )
+    detachedWsSessions = orphanScan.detached
+    if (orphanScan.orphans.length > 0) {
+      await reapOrphanWsSessions(host, sshOptions, timeoutMs, tmuxSessionPrefix, orphanScan.orphans)
+      for (const reaped of orphanScan.orphans) detachedWsSessions.delete(reaped)
     }
   }
 
@@ -517,6 +686,7 @@ async function pollHost(
     host,
     sessions,
     ok: true,
+    detachedWsSessions,
     updatedAt: Date.now(),
   }
 }
@@ -534,7 +704,11 @@ function parseTmuxWindows(
   const wsPrefix = `${tmuxSessionPrefix}-ws-`
 
   for (const line of lines) {
-    const parts = splitTmuxFields(line, 13) ?? splitTmuxFields(line, 12) ?? splitTmuxFields(line, 11)
+    const parts =
+      splitTmuxFields(line, 14) ??
+      splitTmuxFields(line, 13) ??
+      splitTmuxFields(line, 12) ??
+      splitTmuxFields(line, 11)
     if (!parts) {
       continue
     }
@@ -581,7 +755,9 @@ function parseTmuxWindows(
     const agentSessionId = agentType && agentType === launchedAgentType
       ? (agentType === 'antigravity'
           ? normalizedCommand.match(/(?:^|\s)--conversation(?:\s+|=)['"]?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:['"]|\s|$)/i)?.[1]
-          : normalizedCommand.match(/^(?:exec\s+)?(?:[^\s]*\/)?(?:codex\s+resume|claude\s+--resume)\s+['"]?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:['"]|\s|$)/i)?.[1])
+          : agentType === 'gemini'
+            ? normalizedCommand.match(/(?:^|\s)--resume(?:\s+|=)['"]?([0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:['"]|\s|$)/i)?.[1]
+            : normalizedCommand.match(/^(?:exec\s+)?(?:[^\s]*\/)?(?:codex\s+resume|claude\s+--resume)\s+['"]?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:['"]|\s|$)/i)?.[1])
       : undefined
     const id = buildRemoteSessionId(host, sessionName, windowIndex, windowId)
     if (paneKeys && (!agentType || agentType === 'claude' || agentType === 'claude-rp' || agentType === 'codex' || agentType === 'antigravity') &&
@@ -649,4 +825,6 @@ export {
   enrichSessionsWithStatus,
   cleanupRemoteContentCache,
   remoteContentCache,
+  findOrphanWsSessions,
+  buildReapOrphanWsCommand,
 }

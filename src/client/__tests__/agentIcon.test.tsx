@@ -85,6 +85,18 @@ describe('AgentIcon', () => {
     expect(icon.props.className).toBe('icon')
   })
 
+  test('renders Gemini icon for gemini sessions and cpa-gemini commands', () => {
+    const byType = TestRenderer.create(
+      <AgentIcon agentType="gemini" className="icon" />
+    )
+    expect(byType.root.findByProps({ viewBox: '0 0 24 24' }).props.className).toBe('icon')
+
+    const byCmd = TestRenderer.create(
+      <AgentIcon command="cpa-gemini --model gemini4-h" />
+    )
+    expect(byCmd.root.findByProps({ viewBox: '0 0 24 24' })).toBeTruthy()
+  })
+
   test('falls back to terminal icon for unknown agent', () => {
     const renderer = TestRenderer.create(
       <AgentIcon command="bash" className="fallback" />

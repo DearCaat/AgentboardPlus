@@ -31,6 +31,13 @@ final class SessionActionsTests: XCTestCase {
         XCTAssertTrue(CommandPermission.state("agy --dangerously-skip-permissions").enabled)
     }
 
+    func testGeminiPresetAndIconAreBundled() {
+        let preset = CommandPreset.defaults.first { $0.agentType == "gemini" }
+        XCTAssertEqual(preset?.command, "cpa-gemini")
+        XCTAssertNotNil(UIImage(named: "Harness-gemini"))
+        XCTAssertFalse(CommandPermission.state("cpa-gemini").available)
+    }
+
     func testCreateWaitsForDirectResponseAndSendsExactlyOnce() async throws {
         let socket = Socket([snapshot,
             #"{"type":"session-update","session":{"id":"other","name":"Other","projectPath":"/tmp","status":"unknown"}}"#,

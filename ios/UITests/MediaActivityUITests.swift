@@ -70,7 +70,9 @@ final class MediaActivityUITests: XCTestCase {
         let row = app.buttons["session-" + id]
         XCTAssertTrue(row.waitForExistence(timeout: 15)); row.tap()
         let media = app.buttons["available-media"]
-        XCTAssertTrue(media.waitForExistence(timeout: 15)); media.tap()
+        XCTAssertTrue(media.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.tapPresentingSheet(media, sheet: app.navigationBars["Media and links"], timeout: 10),
+                      "Media sheet did not open\n" + app.debugDescription)
         let first = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "media-item-")).firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 15))
         capture("catalog")
@@ -79,7 +81,11 @@ final class MediaActivityUITests: XCTestCase {
         let next = app.buttons["Next"]
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: next)
         XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 10), .completed)
-        next.tap(); XCTAssertTrue(app.buttons["Previous"].isEnabled)
+        next.tap()
+        // Neighbor controls stay disabled until the lookup for the new image completes.
+        let previous = app.buttons["Previous"]
+        XCTAssertTrue(waitUntil(timeout: 15) { previous.exists && previous.isEnabled },
+                       "Previous did not become enabled after opening the next image")
         capture("image-neighbor")
         let preview = app.navigationBars["Media"]
         preview.buttons["Done"].tap()

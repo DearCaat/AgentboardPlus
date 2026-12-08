@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.49.0](https://github.com/gbasin/agentboard/compare/v0.48.3...v0.49.0) (2026-11-29)
+
+
+### Features
+
+* improve mobile terminal quick keys ([#621](https://github.com/gbasin/agentboard/issues/621)) ([631dff7](https://github.com/gbasin/agentboard/commit/631dff78e5f251f602c31024ff017041689902f0))
+
+## [0.48.3](https://github.com/gbasin/agentboard/compare/v0.48.2...v0.48.3) (2026-11-28)
+
+
+### Bug Fixes
+
+* keep Claude fork prompts off parent session cards ([#619](https://github.com/gbasin/agentboard/issues/619)) ([a6c0723](https://github.com/gbasin/agentboard/commit/a6c07235b03083566dfe7703094e0dcdc8b6929b))
+
+## [0.48.2](https://github.com/gbasin/agentboard/compare/v0.48.1...v0.48.2) (2026-11-24)
+
+
+### Bug Fixes
+
+* recover PR chips from Antigravity background commands ([#616](https://github.com/gbasin/agentboard/issues/616)) ([4f28483](https://github.com/gbasin/agentboard/commit/4f284832f28b938838b2a86bcd03386c47113a8e))
+
 ## [0.48.1](https://github.com/gbasin/agentboard/compare/v0.48.0...v0.48.1) (2026-11-24)
 
 

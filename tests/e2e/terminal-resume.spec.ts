@@ -167,16 +167,17 @@ async function write(page: Page, text: string) {
   await page.keyboard.press('Enter')
 }
 
-async function visibility(page: Page, value: 'hidden' | 'visible', extraSignals = false) {
-  await page.evaluate(({ value, extraSignals }) => {
+async function visibility(page: Page, value: 'hidden' | 'visible', pageTransition = false) {
+  await page.evaluate(({ value, pageTransition }) => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => value })
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => value === 'hidden' })
     document.dispatchEvent(new Event('visibilitychange'))
-    if (extraSignals) {
+    if (pageTransition && value === 'hidden') window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+    if (pageTransition && value === 'visible') {
       window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
       document.dispatchEvent(new Event('visibilitychange'))
     }
-  }, { value, extraSignals })
+  }, { value, pageTransition })
 }
 
 async function paste(page: Page, text: string) {
@@ -186,6 +187,25 @@ async function paste(page: Page, text: string) {
     textarea.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
   }, text)
 }
+
+test('quick tab switch preserves the attached terminal and accepts input immediately', async ({ page, panes }) => {
+  const wire = new Wire()
+  await wire.install(page)
+  await page.goto('/')
+  await select(page, panes.a, wire)
+  const ready = wire.readyCount(panes.a.id)
+  const connections = wire.connections
+  const before = wire.sent.length
+
+  await visibility(page, 'hidden')
+  await visibility(page, 'visible')
+  await expect(page.getByTestId('terminal-recovery-status')).toHaveCount(0)
+  await write(page, 'AFTER_TAB_SWITCH')
+  await expect.poll(panes.a.capture).toContain('AFTER_TAB_SWITCH')
+  expect(wire.sent.slice(before).filter(frame => ['terminal-detach', 'terminal-attach'].includes(frame.type))).toHaveLength(0)
+  expect(wire.readyCount(panes.a.id)).toBe(ready)
+  expect(wire.connections).toBe(connections)
+})
 
 test('resume gates keyboard and paste until verified reattach, retaining a healthy socket', async ({ page, panes }, testInfo) => {
   const wire = new Wire()
@@ -197,7 +217,7 @@ test('resume gates keyboard and paste until verified reattach, retaining a healt
   wire.holdPongs = true
   const before = wire.readyCount(panes.a.id)
   const connections = wire.connections
-  await visibility(page, 'hidden')
+  await visibility(page, 'hidden', true)
   await visibility(page, 'visible')
   await expect.poll(() => wire.sent.filter(f => f.type === 'ping').length).toBeGreaterThan(0)
   await expect(page.getByTestId('terminal-recovery-status')).toContainText('Reconnecting')
@@ -232,7 +252,7 @@ test('overlapping resume signals verify once without replacing a healthy socket'
   const before = wire.readyCount(panes.a.id)
   const pings = wire.sent.filter(f => f.type === 'ping').length
   const connections = wire.connections
-  await visibility(page, 'hidden')
+  await visibility(page, 'hidden', true)
   await visibility(page, 'visible', true)
   await expect.poll(() => wire.sent.filter(f => f.type === 'ping').length).toBe(pings + 1)
   wire.releasePongs()
@@ -249,7 +269,7 @@ test('missing resume pong replaces the socket without replaying blocked input', 
   await select(page, panes.a, wire)
   const before = wire.readyCount(panes.a.id)
   wire.holdPongs = true
-  await visibility(page, 'hidden')
+  await visibility(page, 'hidden', true)
   await visibility(page, 'visible')
   await write(page, 'DO_NOT_REPLAY')
   await expect.poll(() => wire.connections, { timeout: 10_000 }).toBe(2)
@@ -270,7 +290,7 @@ test('A-B-A selection during recovery accepts input only in final A', async ({ p
   await select(page, panes.a, wire)
   const before = wire.readyCount(panes.a.id)
   wire.holdPongs = true
-  await visibility(page, 'hidden')
+  await visibility(page, 'hidden', true)
   await visibility(page, 'visible')
   await card(page, panes.b).click()
   await card(page, panes.a).click()
@@ -472,7 +492,7 @@ test('recovery text stays with its terminal until explicitly reviewed and sent',
   await page.goto('/')
   await select(page, panes.a, wire)
   wire.holdPongs = true
-  await visibility(page, 'hidden')
+  await visibility(page, 'hidden', true)
   await visibility(page, 'visible')
   await write(page, 'UNSENT_ORIGINAL')
   await paste(page, 'PASTED_DRAFT')
@@ -517,7 +537,7 @@ test('locally saved recovery text survives reload and a new document until expli
   await page.goto('/')
   await select(page, panes.a, wire)
   wire.holdPongs = true
-  await visibility(page, 'hidden')
+  await visibility(page, 'hidden', true)
   await visibility(page, 'visible')
   await write(page, 'PERSISTED_REVIEW_ONLY')
   await expect(page.getByRole('textbox', { name: /Unsent text for/ })).toHaveValue('PERSISTED_REVIEW_ONLY\n')

@@ -810,4 +810,32 @@ describe('SshTerminalProxy sync terminal feature', () => {
       }
     }
   })
+
+  test('routes one-shot tmux commands via controlSshOptions while -tt PTY uses sshOptions', async () => {
+    const harness = createSshHarness({ ttyAvailable: true })
+    const proxy = new SshTerminalProxy({
+      connectionId: 'conn-split',
+      sessionName: 'test-split-session',
+      baseSession: '',
+      host: 'remote-host',
+      sshOptions: ['-o', 'ControlPath=/tmp/pty-sock'],
+      controlSshOptions: ['-o', 'ControlPath=/tmp/ctl-sock'],
+      onData: () => {},
+      spawn: harness.spawn,
+      spawnSync: harness.spawnSync,
+    })
+
+    await proxy.start()
+    const ptyCalls = harness.spawnCalls.filter(c => c.mode === 'terminal')
+    const pipeCalls = harness.spawnCalls.filter(c => c.mode === 'pipe')
+    expect(ptyCalls).toHaveLength(1)
+    expect(ptyCalls[0].args).toContain('ControlPath=/tmp/pty-sock')
+    expect(ptyCalls[0].args).not.toContain('ControlPath=/tmp/ctl-sock')
+    expect(pipeCalls.length).toBeGreaterThan(0)
+    for (const call of pipeCalls) {
+      expect(call.args).toContain('ControlPath=/tmp/ctl-sock')
+      expect(call.args).not.toContain('ControlPath=/tmp/pty-sock')
+    }
+    await proxy.dispose()
+  })
 })

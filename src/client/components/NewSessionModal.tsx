@@ -33,6 +33,23 @@ interface NewSessionModalProps {
   initialCommand?: string
 }
 
+const GEMINI_MODELS = ['gemini4-h', 'gemini4-neon', 'gemini4-carbon'] as const
+const GEMINI_MODES = ['ask', 'task'] as const
+
+function readCommandFlag(command: string, flag: string): string | undefined {
+  const m = new RegExp(`(?:^|\\s)${flag}(?:\\s+|=)([^\\s]+)`).exec(command)
+  return m?.[1]
+}
+
+function setCommandFlag(command: string, flag: string, value: string): string {
+  const re = new RegExp(`(^|\\s)(${flag}(?:\\s+|=))([^\\s]+)`)
+  if (re.test(command)) {
+    return command.replace(re, `$1${flag} ${value}`)
+  }
+  const trimmed = command.trim()
+  return trimmed ? `${trimmed} ${flag} ${value}` : `cpa-gemini ${flag} ${value}`
+}
+
 export default function NewSessionModal({
   isOpen,
   onClose,
@@ -282,12 +299,21 @@ export default function NewSessionModal({
     commandAgentType && !yoloChecked ? yoloConflict(command, commandAgentType) : null
   const yoloDisabled = !yoloSupported || yoloConflictReason !== null
   const yoloTooltip = !commandAgentType
-    ? t('Enter a supported agent command (claude, codex, pi, grok, devin, omp, agy)')
+    ? t('Enter a supported agent command (claude, codex, pi, grok, devin, omp, agy, cpa-gemini)')
     : commandAgentType === 'pi'
       ? t('Pi has no permission prompts — nothing to enable')
-      : yoloConflictReason
-        ? translateServerError(locale, yoloConflictReason)
-        : t('Append {flag}', { flag: yoloFlagFor(commandAgentType) ?? '' })
+      : commandAgentType === 'gemini'
+        ? t('Gemini does not support a permission-bypass flag')
+        : yoloConflictReason
+          ? translateServerError(locale, yoloConflictReason)
+          : t('Append {flag}', { flag: yoloFlagFor(commandAgentType) ?? '' })
+
+  const activeGeminiModel = commandAgentType === 'gemini'
+    ? (readCommandFlag(command, '--model') ?? 'gemini4-h')
+    : null
+  const activeGeminiMode = commandAgentType === 'gemini'
+    ? (readCommandFlag(command, '--mode')?.toLowerCase() === 'task' ? 'task' : 'ask')
+    : null
 
   const handleYoloToggle = (checked: boolean) => {
     setYoloMode(checked)
@@ -477,6 +503,45 @@ export default function NewSessionModal({
               placeholder={t('Enter command...')}
               className="input mt-2 font-mono text-xs"
             />
+
+            {commandAgentType === 'gemini' && (
+              <div className="mt-2 space-y-2 rounded border border-border bg-surface/40 p-2" data-testid="gemini-options">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-secondary">{t('Model')}</span>
+                  {GEMINI_MODELS.map((model) => {
+                    const isSelected = activeGeminiModel === model
+                    return (
+                      <button
+                        key={model}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => setCommand(setCommandFlag(command, '--model', model))}
+                        className={`btn px-2 py-0.5 font-mono text-[11px] ${isSelected ? 'btn-primary' : ''}`}
+                      >
+                        {model}
+                      </button>
+                    )
+                  })}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-secondary">{t('Mode')}</span>
+                  {GEMINI_MODES.map((mode) => {
+                    const isSelected = activeGeminiMode === mode
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() => setCommand(setCommandFlag(command, '--mode', mode))}
+                        className={`btn px-2 py-0.5 font-mono text-[11px] ${isSelected ? 'btn-primary' : ''}`}
+                      >
+                        {mode}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
 
             <label
               className={`mt-2 flex items-center gap-2 text-xs ${

@@ -70,11 +70,51 @@ test('lease handshake precedes attach and replacement claims are per document', 
   expect(replacement.sent[0]).toEqual({ type: 'terminal-resume', token: 'document-capability', claim: 2 })
 })
 
+test('a quick tab switch retains the live attachment and its background output', () => {
+  const ws = openReady()
+  const epoch = manager.getConnectionEpoch()
+  const attachId = ws.sent.findLast(m => m.type === 'terminal-attach')!.attachId
+  const output = { type: 'terminal-output', sessionId: 'A', attachId, outputSeq: 1, data: 'background' }
+  const received: object[] = []
+  manager.subscribe(message => received.push(message))
+
+  visible(false)
+  expect(manager.send({ type: 'terminal-input', sessionId: 'A', data: 'hidden' })).toBe(false)
+  ws.receive(output)
+  visible(true)
+
+  expect(ws.sent.some(m => m.type === 'terminal-detach')).toBe(false)
+  ws.pong()
+  expect(received).toEqual([expect.objectContaining(output)])
+  expect(manager.getConnectionEpoch()).toBe(epoch)
+  expect(manager.send({ type: 'terminal-input', sessionId: 'A', data: 'foreground' })).toBe(true)
+})
+
+test('a long-hidden tab preserves its attachment after a matching pong', () => {
+  const ws = openReady()
+  const originalNow = Date.now
+  const hiddenAt = Date.now()
+  visible(false)
+  Date.now = () => hiddenAt + 16_000
+  try {
+    visible(true)
+    expect(ws.sent.some(message => message.type === 'terminal-detach')).toBe(false)
+    expect(ws.sent.at(-1)?.type).toBe('ping')
+    const epoch = manager.getConnectionEpoch()
+    ws.pong()
+    expect(manager.getConnectionEpoch()).toBe(epoch)
+    expect(manager.getStatus()).toBe('connected')
+    expect(manager.send({ type: 'terminal-input', sessionId: 'A', data: 'resumed' })).toBe(true)
+  } finally { Date.now = originalNow }
+})
+
 test('hidden, verification and unacknowledged reattach reject typing and paste', () => {
   const ws = openReady()
   expect(manager.send({ type: 'terminal-input', sessionId: 'A', data: 'before' })).toBe(true)
   visible(false)
   expect(manager.send({ type: 'terminal-input', sessionId: 'A', data: 'hidden' })).toBe(false)
+  emit('pagehide')
+  expect(ws.sent.some(m => m.type === 'terminal-detach')).toBe(true)
   visible(true)
   expect(manager.send({ type: 'terminal-paste', sessionId: 'A', data: 'probing' })).toBe(false)
   const epoch = manager.getConnectionEpoch()
@@ -139,7 +179,7 @@ test('stale A readiness and output cannot activate a later A attachment', () => 
 test('late parser ACK cannot release a replacement connection output budget', () => {
   const ws = openReady()
   const oldEpoch = manager.getConnectionEpoch()
-  visible(false); visible(true); ws.pong()
+  emit('pagehide'); emit('pageshow', { persisted: true }); ws.pong()
   const currentEpoch = manager.getConnectionEpoch()
   expect(currentEpoch).toBeGreaterThan(oldEpoch)
   const before = ws.sent.length

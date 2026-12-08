@@ -1,7 +1,7 @@
 import type { AgentType } from '../shared/types'
 import type { SessionOrganization } from './sessionOrganization'
 
-export const presetHarnesses = new Set<string>(['claude', 'claude-rp', 'codex', 'pi', 'devin', 'grok', 'omp', 'antigravity'])
+export const presetHarnesses = new Set<string>(['claude', 'claude-rp', 'codex', 'pi', 'devin', 'grok', 'omp', 'antigravity', 'gemini'])
 
 export function validPresetConversationId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value)

@@ -600,6 +600,33 @@ describe('useTerminal', () => {
     })
   })
 
+  test('disables browser writing suggestions and grammar overlays on xterm helper textarea', async () => {
+    const { container } = createContainerMock()
+    let renderer!: TestRenderer.ReactTestRenderer
+    await act(async () => {
+      renderer = TestRenderer.create(
+        <TerminalHarness
+          sessionId="session-1"
+          tmuxTarget="agentboard:@1"
+          sendMessage={() => {}}
+          subscribe={() => () => {}}
+          theme={{ background: '#000' }}
+          fontSize={12}
+        />,
+        { createNodeMock: () => container },
+      )
+      await Promise.resolve()
+    })
+    const terminal = TerminalMock.instances[0]
+    expect(terminal?.textarea?.getAttribute('writingsuggestions')).toBe('false')
+    expect(terminal?.textarea?.getAttribute('data-ms-editor')).toBe('false')
+    expect(terminal?.textarea?.getAttribute('autocomplete')).toBe('off')
+    expect(terminal?.textarea?.getAttribute('data-gramm')).toBe('false')
+    expect(terminal?.textarea?.getAttribute('data-gramm_editor')).toBe('false')
+    expect(terminal?.textarea?.getAttribute('data-enable-grammarly')).toBe('false')
+    act(() => { renderer.unmount() })
+  })
+
   test('attaches, forwards input/output, and handles key events', () => {
     const clipboardWrites: string[] = []
     globalAny.navigator = {

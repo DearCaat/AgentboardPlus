@@ -54,7 +54,12 @@ class Proxy implements ITerminalProxy {
 }
 
 const active: Array<{ runtime: TerminalRuntime; peer: TerminalPeer }> = []
-afterEach(async () => { for (const value of active.splice(0)) await value.runtime.dispose(value.peer) })
+afterEach(async () => {
+  for (const value of active.splice(0)) {
+    await value.runtime.dispose(value.peer)
+    await value.runtime.shutdown()
+  }
+})
 
 function fixture() {
   const sessions = new Map<string, Session>(['A', 'B'].map((id, i) => [id, {
@@ -342,7 +347,7 @@ test('close while history capture is pending never switches the disposed observe
   expect(f.messages.some(m => m.type === 'terminal-ready')).toBe(false)
 })
 
-test('returning to an SSH window replays live background output and keeps its channel', async () => {
+test('returning to an SSH window replays live background output and keeps its channel without SSH sizing round-trips', async () => {
   const allowed = config.remoteAllowAttach
   config.remoteAllowAttach = true
   const f = fixture()
@@ -352,7 +357,8 @@ test('returning to an SSH window replays live background output and keeps its ch
     f.attach('A', 1); await until(() => f.peer.data.inputReady)
     f.attach('B', 2); await until(() => f.peer.data.inputReady)
     const [first, second] = f.proxies
-    expect(first.sizing).toEqual([true, false])
+    expect(first.options.initialSizeParticipation).toBe(true)
+    expect(first.sizing).toEqual([])
     f.messages.length = 0
     first.options.onData('background-output')
     expect(f.messages).toHaveLength(0)
@@ -367,9 +373,9 @@ test('returning to an SSH window replays live background output and keeps its ch
       .map(message => message.data).join('')
     expect(restoredScreen).toContain('background-output')
     expect(restoredScreen).not.toContain('redraw:board:@1')
-    expect(first.sizing).toEqual([true, false, true])
+    expect(first.sizing).toEqual([])
     expect(first.writes).toEqual([{ target: 'board:@0', data: 'back on A' }])
-    expect(second.sizing).toEqual([true, false])
+    expect(second.sizing).toEqual([])
     expect(second.disposed).toBe(false)
 
     f.messages.length = 0
@@ -380,11 +386,14 @@ test('returning to an SSH window replays live background output and keeps its ch
     expect(f.proxies).toHaveLength(3)
     expect(f.proxies[2].options.sessionName).not.toBe(second.options.sessionName)
     await f.runtime.dispose(f.peer)
+    expect(first.disposed).toBe(false)
+    expect(f.proxies[2].disposed).toBe(false)
+    await f.runtime.shutdown()
     expect(f.proxies.every(proxy => proxy.disposed)).toBe(true)
   } finally { config.remoteAllowAttach = allowed }
 })
 
-test('switching through five windows keeps every SSH channel until the lease ends', async () => {
+test('switching through five windows keeps every SSH channel in the global pool across peer disposal', async () => {
   const allowed = config.remoteAllowAttach
   config.remoteAllowAttach = true
   const f = fixture()
@@ -404,30 +413,38 @@ test('switching through five windows keeps every SSH channel until the lease end
     expect(f.proxies).toHaveLength(5)
     expect(f.proxies.every(proxy => proxy.starts === 1 && !proxy.disposed)).toBe(true)
     await f.runtime.dispose(f.peer)
+    expect(f.proxies.every(proxy => !proxy.disposed)).toBe(true)
+    await f.runtime.shutdown()
     expect(f.proxies.every(proxy => proxy.disposed)).toBe(true)
   } finally { config.remoteAllowAttach = allowed }
 })
 
 
-test('retained SSH stays private to its browser and switching windows releases the old proxy', async () => {
+test('multiple browsers and fresh tabs share one persistent SSH proxy per remote window with <20ms warm snapshot', async () => {
   const allowed = config.remoteAllowAttach
   config.remoteAllowAttach = true
   const proxies: Proxy[] = []
+  let captures = 0
   const leases = new TerminalLeases(() => {}, {
     createProxy: options => {
       const proxy = new Proxy(options)
       proxies.push(proxy)
       return proxy
     },
-    capture: async () => null,
+    capture: async target => {
+      captures += 1
+      return `initial:${target}\r\n`
+    },
   })
   function createSocket() {
     const frames: Array<Record<string, unknown>> = []
+    let state = 1
     const peer = {
-      readyState: 1,
+      get readyState() { return state },
       data: { id: crypto.randomUUID(), lease: null, outputSerial: 0, outstandingBytes: 0, outstanding: new Map() },
       getBufferedAmount: () => 0,
       send(payload: string) { frames.push(JSON.parse(payload)); return payload.length },
+      close() { state = 3 },
     } as unknown as Parameters<TerminalLeases['handle']>[0]
     return { peer, frames }
   }
@@ -441,28 +458,103 @@ test('retained SSH stays private to its browser and switching windows releases t
     const first = createSocket()
     const second = createSocket()
     const attach = async (socket: ReturnType<typeof createSocket>, id: string, attachId: number, cols: number, rows: number) => {
+      const t0 = performance.now()
       leases.handle(socket.peer, { type: 'terminal-attach', sessionId: id, attachId, cols, rows })
       await until(() => socket.frames.some(frame => frame.type === 'terminal-ready' && frame.attachId === attachId))
+      return performance.now() - t0
     }
     leases.handle(first.peer, { type: 'terminal-resume', claim: 1 })
     await attach(first, sessionId, 1, 120, 40)
+    expect(proxies).toHaveLength(1)
+    expect(captures).toBe(1)
+
+    // Second browser connects WITHOUT first's lease.token (simulating new tab / route jump)
     leases.handle(second.peer, { type: 'terminal-resume', claim: 1 })
-    await attach(second, sessionId, 1, 48, 20)
-    const [desktop, mobile] = proxies
-    expect(desktop.dimensions).toEqual([[120, 40]])
-    expect(mobile.dimensions).toEqual([[48, 20]])
-    expect(desktop.options.sessionName).not.toBe(mobile.options.sessionName)
-    leases.handle(second.peer, { type: 'terminal-resize', sessionId, attachId: 1, cols: 50, rows: 22 })
-    expect(desktop.dimensions).toEqual([[120, 40]])
-    expect(mobile.dimensions.at(-1)).toEqual([50, 22])
-    await attach(second, otherWindow, 2, 50, 22)
-    expect(mobile.disposed).toBe(true)
-    expect(desktop.disposed).toBe(false)
-    expect(proxies.filter(proxy => !proxy.disposed)).toHaveLength(2)
+    const warmMs = await attach(second, sessionId, 1, 48, 20)
+    expect(warmMs).toBeLessThan(20)
+    expect(proxies).toHaveLength(1)
+    expect(captures).toBe(1)
+    expect(proxies[0].starts).toBe(1)
+    expect(proxies[0].switches).toEqual(['board:@1'])
+    expect(proxies[0].sizing).toEqual([])
+    expect(proxies[0].dimensions).toEqual([[120, 40], [48, 20]])
+
+    // Live output broadcasts to both active subscribers
+    first.frames.length = 0
+    second.frames.length = 0
+    proxies[0].options.onData('shared-broadcast-line\r\n')
+    await until(() =>
+      first.frames.some(f => f.type === 'terminal-output' && String(f.data).includes('shared-broadcast-line')) &&
+      second.frames.some(f => f.type === 'terminal-output' && String(f.data).includes('shared-broadcast-line')),
+    )
+
+    // Closing both browsers unsubscribes them without disposing the shared proxy
+    leases.close(first.peer)
+    leases.close(second.peer)
+    expect(proxies[0].disposed).toBe(false)
+    expect(proxies[0].sizing).toEqual([])
+
+    // Output arriving while zero browsers are connected is buffered in @xterm/headless
+    proxies[0].options.onData('while-disconnected\r\n')
+
+    // Brand-new third connection (no resume token at all) gets instant snapshot with 0 SSH calls
+    const third = createSocket()
+    leases.handle(third.peer, { type: 'terminal-resume', claim: 1 })
+    const reconnectMs = await attach(third, sessionId, 1, 48, 20)
+    expect(reconnectMs).toBeLessThan(20)
+    expect(proxies).toHaveLength(1)
+    expect(captures).toBe(1)
+    const snapshot = third.frames.filter(f => f.type === 'terminal-output').map(f => f.data).join('')
+    expect(snapshot).toContain('shared-broadcast-line')
+    expect(snapshot).toContain('while-disconnected')
+
+    // Attaching to a second remote window allocates a second pooled proxy (1 per session.id)
+    await attach(third, otherWindow, 2, 80, 24)
+    expect(proxies).toHaveLength(2)
+    expect(proxies[0].disposed).toBe(false)
+    expect(proxies[1].disposed).toBe(false)
+
+    // Catalog removal retires pooled proxies
     leases.update([], true)
     await until(() => proxies.every(proxy => proxy.disposed))
   } finally {
     await leases.shutdown()
+    config.remoteAllowAttach = allowed
+  }
+})
+
+test('idle remote SSH terminals expire only after remoteIdleTtlMs with zero subscribers', async () => {
+  const allowed = config.remoteAllowAttach
+  config.remoteAllowAttach = true
+  const proxies: Proxy[] = []
+  const sessions = new Map<string, Session>([
+    ['R1', { id: 'R1', name: 'R1', tmuxWindow: 'board:@1', projectPath: '/tmp', status: 'unknown', lastActivity: '', createdAt: '', source: 'external', remote: true, host: 'remote-host' }],
+    ['R2', { id: 'R2', name: 'R2', tmuxWindow: 'board:@2', projectPath: '/tmp', status: 'unknown', lastActivity: '', createdAt: '', source: 'external', remote: true, host: 'remote-host' }],
+  ])
+  const peer1: TerminalPeer = { data: createTerminalPeerData('p1'), readyState: 1, send() {} }
+  const peer2: TerminalPeer = { data: createTerminalPeerData('p2'), readyState: 1, send() {} }
+  const runtime = new TerminalRuntime({
+    remoteIdleTtlMs: 40,
+    getSession: id => sessions.get(id),
+    createProxy: options => { const p = new Proxy(options); proxies.push(p); return p },
+    capture: async () => null,
+    clipboard: { start() {}, stop() {}, arm() {} },
+  })
+  try {
+    runtime.handle(peer1, { type: 'terminal-attach', sessionId: 'R1', attachId: 1, cols: 80, rows: 24 })
+    runtime.handle(peer2, { type: 'terminal-attach', sessionId: 'R2', attachId: 1, cols: 80, rows: 24 })
+    await until(() => peer1.data.inputReady && peer2.data.inputReady)
+    expect(runtime.getRemotePoolSize()).toBe(2)
+
+    // Detach peer1 from R1 while peer2 stays subscribed to R2
+    runtime.suspend(peer1)
+    await Bun.sleep(70)
+    runtime.sweepIdleRemotes()
+    expect(proxies[0].disposed).toBe(true)
+    expect(proxies[1].disposed).toBe(false)
+    expect(runtime.getRemotePoolSize()).toBe(1)
+  } finally {
+    await runtime.shutdown()
     config.remoteAllowAttach = allowed
   }
 })

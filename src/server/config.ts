@@ -255,6 +255,7 @@ export const config = {
   antigravityResumeCmd: process.env.ANTIGRAVITY_RESUME_CMD || 'agy --conversation {sessionId}',
   grokResumeCmd: process.env.GROK_RESUME_CMD || 'grok --resume {sessionId}',
   ompResumeCmd: process.env.OMP_RESUME_CMD || 'omp --resume {logFilePath}',
+  geminiResumeCmd: process.env.GEMINI_RESUME_CMD || 'cpa-gemini --resume {sessionId}',
   enterRefreshDelayMs,
   workingGracePeriodMs,
   historySessionMaxAgeHours,

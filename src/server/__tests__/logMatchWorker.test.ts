@@ -19,6 +19,7 @@ const originalPi = process.env.PI_HOME
 const originalOmpAgentDir = process.env.PI_CODING_AGENT_DIR
 const originalAgentboardData = process.env.AGENTBOARD_DATA_DIR
 const originalGrok = process.env.GROK_HOME
+const originalGemini = process.env.CPA_GEMINI_SESSIONS_DIR
 
 let tempRoot = ''
 
@@ -184,6 +185,8 @@ afterAll(() => {
   else delete process.env.AGENTBOARD_DATA_DIR
   if (originalGrok) process.env.GROK_HOME = originalGrok
   else delete process.env.GROK_HOME
+  if (originalGemini) process.env.CPA_GEMINI_SESSIONS_DIR = originalGemini
+  else delete process.env.CPA_GEMINI_SESSIONS_DIR
 })
 
 beforeEach(async () => {
@@ -197,6 +200,7 @@ beforeEach(async () => {
   process.env.PI_CODING_AGENT_DIR = path.join(tempRoot, 'omp-agent')
   process.env.AGENTBOARD_DATA_DIR = path.join(tempRoot, 'agentboard')
   process.env.GROK_HOME = path.join(tempRoot, 'grok')
+  process.env.CPA_GEMINI_SESSIONS_DIR = path.join(tempRoot, 'cpa-gemini', 'sessions')
   await fs.mkdir(path.join(process.env.CLAUDE_CONFIG_DIR, 'projects'), {
     recursive: true,
   })
@@ -248,6 +252,8 @@ afterEach(async () => {
   else delete process.env.AGENTBOARD_DATA_DIR
   if (originalGrok) process.env.GROK_HOME = originalGrok
   else delete process.env.GROK_HOME
+  if (originalGemini) process.env.CPA_GEMINI_SESSIONS_DIR = originalGemini
+  else delete process.env.CPA_GEMINI_SESSIONS_DIR
 })
 
 const baseSession: Session = {

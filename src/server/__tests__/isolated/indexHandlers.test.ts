@@ -91,6 +91,7 @@ const defaultConfig = {
   piResumeCmd: 'pi --session {logFilePath}',
   antigravityResumeCmd: 'agy --conversation {sessionId}',
   ompResumeCmd: 'omp --resume {logFilePath}',
+  geminiResumeCmd: 'cpa-gemini --resume {sessionId}',
   remoteHosts: [] as string[],
   remotePollMs: 15000,
   remoteTimeoutMs: 4000,
@@ -4749,6 +4750,51 @@ describe('server message handlers', () => {
     expect(createArgs).not.toBeNull()
     expect(createArgs!.command).toBe(
       `agy --model gemini --settings '{"altScreenMode":"always"}' --conversation resume-antigravity`
+    )
+    const wakeResult = sent.find((m) => m.type === 'session-wake-result')
+    expect(wakeResult && 'ok' in wakeResult && wakeResult.ok).toBe(true)
+  })
+
+  test('wakes Gemini session by session ID and strips resume flags', async () => {
+    const { serveOptions } = await loadIndex()
+    const { ws, sent } = createWs()
+    const websocket = serveOptions.websocket
+    if (!websocket) {
+      throw new Error('WebSocket handlers not configured')
+    }
+    websocket.open?.(ws as never)
+
+    const record = makeRecord({
+      sessionId: 'resume-gemini',
+      displayName: 'gemini-session',
+      projectPath: '/tmp/gemini',
+      agentType: 'gemini',
+      logFilePath: '/tmp/cpa-gemini-sessions/-tmp-gemini/resume-gemini.jsonl',
+      currentWindow: null,
+      launchCommand: JSON.stringify('cpa-gemini --model gemini4-neon --mode task --resume old-session'),
+    })
+    seedRecord(record)
+
+    let createArgs: { projectPath: string; name?: string; command?: string } | null = null
+    const createdSession: Session = {
+      ...baseSession,
+      id: 'created-gemini',
+      name: 'gemini-session',
+      tmuxWindow: 'agentboard:55',
+    }
+    sessionManagerState.createWindow = (projectPath, name, command) => {
+      createArgs = { projectPath, name, command }
+      return createdSession
+    }
+
+    websocket.message?.(
+      ws as never,
+      JSON.stringify({ type: 'session-wake', sessionId: 'resume-gemini' })
+    )
+
+    expect(createArgs).not.toBeNull()
+    expect(createArgs!.command).toBe(
+      'cpa-gemini --model gemini4-neon --mode task --resume resume-gemini'
     )
     const wakeResult = sent.find((m) => m.type === 'session-wake-result')
     expect(wakeResult && 'ok' in wakeResult && wakeResult.ok).toBe(true)

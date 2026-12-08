@@ -13,7 +13,7 @@ import { sendTerminal } from './terminalRuntimeTypes'
 
 export async function runTerminalTmux(args: string[], host?: string) {
   const command = host
-    ? ['ssh', ...remoteSshOptions(host), host, `tmux -u ${args.map(shellQuote).join(' ')}`]
+    ? ['ssh', ...remoteSshOptions(host, undefined, 'control'), host, `tmux -u ${args.map(shellQuote).join(' ')}`]
     : ['tmux', ...withTmuxUtf8Flag(args)]
   return timedSpawnAsync(command, { timeout: host ? config.remoteTimeoutMs : config.tmuxTimeoutMs, env: sanitizedTmuxEnv() })
 }

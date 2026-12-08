@@ -38,6 +38,12 @@ final class LiveUITests: XCTestCase {
         app.typeText(command)
         app.tapTerminalKey("Enter")
     }
+    /// A tap can reach the menu button and still present no menu on a loaded
+    /// runner. Wait for the popup, and tap again only while none is shown.
+    func sessionAction(_ title: String, app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        app.openNativeMenu(app.buttons["Session actions"], file: file, line: line)
+        app.tapNativeMenuAction(title, file: file, line: line)
+    }
     func testLiveShellPasteAndBackgroundRecovery() {
         let app = launch()
         let token = String(UUID().uuidString.prefix(8))
@@ -99,8 +105,8 @@ final class LiveUITests: XCTestCase {
         capture("tmux-history-returned-to-live")
     }
 
-    /// Same distance and velocity, with/without an endpoint hold. This fails
-    /// without momentum even though ordinary scrollback still works.
+    /// Compare a slow drag and a flick along the same path, then verify that
+    /// exiting copy mode returns to live output and stays there.
     func testFlickTravelsFurtherAndExitCopyModeStaysLive() throws {
         let app = launch(); open("native-live-one", app: app)
         let token = String(UUID().uuidString.prefix(8))
@@ -115,23 +121,42 @@ final class LiveUITests: XCTestCase {
             }
             return try XCTUnwrap(values.min(), "Expected seeded rows in terminal: " + text)
         }
-        func swipe(hold: TimeInterval) {
+        func settledDrag(from live: Int) throws -> Int {
+            let deadline = Date().addingTimeInterval(20)
+            var previous = live
+            repeat {
+                let current = try earliest()
+                if current < live - 10 && current == previous { return current }
+                previous = current
+                Thread.sleep(forTimeInterval: 1)
+            } while Date() < deadline
+            return try XCTUnwrap(nil, "Reference drag did not settle in history (live: \(live), last: \(previous))")
+        }
+        func swipe(velocity: Double) {
             terminal.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.2))
                 .press(forDuration: 0, thenDragTo: terminal.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.8)),
-                       withVelocity: XCUIGestureVelocity(rawValue: 1200), thenHoldForDuration: hold)
-            Thread.sleep(forTimeInterval: 1.5)
+                       withVelocity: XCUIGestureVelocity(rawValue: velocity), thenHoldForDuration: 0)
         }
-        swipe(hold: 0.25)
-        let drag = try earliest()
-        app.buttons["Session actions"].tap(); app.tapNativeMenuAction("Scroll to bottom")
+        // Use identical coordinates and a reference speed below WebKit's coast threshold.
+        let live = try earliest()
+        swipe(velocity: 60)
+        let drag = try settledDrag(from: live)
+        sessionAction("Scroll to bottom", app: app)
         XCTAssertTrue(output("FLICK_\(token)_400", in: app).waitForExistence(timeout: 5))
-        swipe(hold: 0)
-        let flick = try earliest()
-        XCTAssertLessThan(flick, drag - 10, "Flick must traverse more history than the same drag held still at release")
-        let evidence = XCTAttachment(string: "Earliest visible row: held drag \(drag), flick \(flick); additional history \(drag - flick) lines")
+        swipe(velocity: 1200)
+        // Scroll events reach tmux asynchronously, so wait for the measured
+        // distance itself rather than sampling after a fixed pause.
+        let deadline = Date().addingTimeInterval(20)
+        var flick = try earliest()
+        while flick >= drag - 10 && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.5)
+            flick = try earliest()
+        }
+        XCTAssertLessThan(flick, drag - 10, "Flick must traverse more history than a slow drag along the same path")
+        let evidence = XCTAttachment(string: "Earliest visible row: slow drag \(drag), flick \(flick); additional history \(drag - flick) lines")
         evidence.name = "flick-distance"; evidence.lifetime = .keepAlways; add(evidence)
         capture("flick-momentum-history")
-        app.buttons["Session actions"].tap(); app.tapNativeMenuAction("Exit copy mode")
+        sessionAction("Exit copy mode", app: app)
         XCTAssertTrue(output("FLICK_\(token)_400", in: app).waitForExistence(timeout: 5))
         Thread.sleep(forTimeInterval: 1.5)
         XCTAssertTrue(output("FLICK_\(token)_400", in: app).exists, "Exit copy mode must remain at live output")
@@ -150,7 +175,7 @@ final class LiveUITests: XCTestCase {
                        withVelocity: XCUIGestureVelocity(rawValue: 1200), thenHoldForDuration: 0)
         }
         flick()
-        app.buttons["Session actions"].tap(); app.tapNativeMenuAction("Select text")
+        sessionAction("Select text", app: app)
         let snapshot = app.textViews["terminal-snapshot-text"]
         XCTAssertTrue(snapshot.waitForExistence(timeout: 10))
         let frozen = snapshot.value as? String
@@ -239,8 +264,7 @@ final class LiveUITests: XCTestCase {
         let token = "SNAPSHOT_" + String(UUID().uuidString.prefix(8))
         type("printf '%s\\n' " + token, app: app)
         XCTAssertTrue(output(token, in: app).waitForExistence(timeout: 5))
-        app.buttons["Session actions"].tap()
-        app.tapNativeMenuAction("Select text")
+        sessionAction("Select text", app: app)
         let snapshot = app.textViews["terminal-snapshot-text"]
         XCTAssertTrue(snapshot.waitForExistence(timeout: 10))
         XCTAssertTrue((snapshot.value as? String ?? "").contains(token))
