@@ -1,0 +1,515 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  RemoteChannelProbe,
+  SendClientMessage,
+  Session,
+  SubscribeServerMessage,
+  TerminalDiagnostics,
+  TerminalReconnectScope,
+} from '@shared/types'
+import { useSessionStore, type ConnectionStatus } from '../stores/sessionStore'
+import {
+  getSessionDisplayName,
+  useSessionOrganizationStore,
+} from '../stores/sessionOrganizationStore'
+import { useOnClickOutside } from '../hooks/useOnClickOutside'
+import { useEscapeToClose } from '../hooks/useEscapeToClose'
+import { getConnectionStatusText } from '../utils/sessionStatus'
+import {
+  AlertTriangleIcon,
+  RefreshCcw01Icon,
+  SpinnerIcon,
+  XCloseIcon,
+} from './icons'
+import { ICON_SIZE } from './controlStyles'
+import { useTranslation } from '../locale'
+
+interface ConnectionMenuProps {
+  session: Session | null
+  sessions: Session[]
+  connectionStatus: ConnectionStatus
+  sendMessage: SendClientMessage
+  subscribe: SubscribeServerMessage
+  onRefreshView: () => void
+  placement?: 'up' | 'down'
+  compact?: boolean
+}
+
+function formatRate(bytesPerSec: number | undefined): string {
+  const value = bytesPerSec ?? 0
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB/s`
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} KB/s`
+  return `${value} B/s`
+}
+
+function formatProbe(probe: RemoteChannelProbe | undefined, t: ReturnType<typeof useTranslation>): string {
+  if (!probe) return t('Not tested')
+  if (probe.ok && probe.rttMs !== null) return `${probe.rttMs} ms`
+  if (probe.state === 'timeout') return probe.rttMs !== null ? t('Timeout ({ms} ms)', { ms: probe.rttMs }) : t('Timeout')
+  if (probe.state === 'no-socket') return t('No active socket')
+  return probe.error ?? t('Failed')
+}
+
+function probeSeverity(probe: RemoteChannelProbe | undefined): 'good' | 'warn' | 'bad' | 'neutral' {
+  if (!probe) return 'neutral'
+  if (!probe.ok) return probe.state === 'no-socket' ? 'neutral' : 'bad'
+  if (probe.rttMs !== null && probe.rttMs >= 1500) return 'warn'
+  return 'good'
+}
+
+export default function ConnectionMenu({
+  session,
+  sessions,
+  connectionStatus,
+  sendMessage,
+  subscribe,
+  onRefreshView,
+  placement = 'up',
+  compact = false,
+}: ConnectionMenuProps) {
+  const t = useTranslation()
+  const tRef = useRef(t)
+  tRef.current = t
+  const sessionId = session?.id ?? null
+  const wsRttMs = useSessionStore((state) => state.wsRttMs)
+  const setWsRttMs = useSessionStore((state) => state.setWsRttMs)
+  const sessionOrgMap = useSessionOrganizationStore((state) => state.organization.sessions)
+
+  const [open, setOpen] = useState(false)
+  const [diagnostics, setDiagnostics] = useState<TerminalDiagnostics | null>(null)
+  const [probing, setProbing] = useState(false)
+  const [reconnecting, setReconnecting] = useState<TerminalReconnectScope | null>(null)
+  const [confirmHostReset, setConfirmHostReset] = useState(false)
+  const [actionMessage, setActionMessage] = useState<string | null>(null)
+
+  const containerRef = useRef<HTMLDivElement>(null)
+  const nextReqIdRef = useRef(0)
+  const pendingDiagRef = useRef<{ requestId: number; startedAt: number; probe: boolean } | null>(null)
+  const pendingReconnectRef = useRef<{ requestId: number; scope: TerminalReconnectScope } | null>(null)
+  const diagTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const clearTimers = useCallback(() => {
+    if (diagTimerRef.current) {
+      clearTimeout(diagTimerRef.current)
+      diagTimerRef.current = null
+    }
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current)
+      reconnectTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => clearTimers, [clearTimers])
+
+  // Clear per-session diagnostics when switching windows
+  useEffect(() => {
+    setDiagnostics(null)
+    setProbing(false)
+    setReconnecting(null)
+    setConfirmHostReset(false)
+    setActionMessage(null)
+    pendingDiagRef.current = null
+    pendingReconnectRef.current = null
+    clearTimers()
+  }, [session?.id, clearTimers])
+
+  const handleClosePopover = useCallback(() => {
+    setOpen(false)
+    setConfirmHostReset(false)
+  }, [])
+
+  const handleEscape = useCallback(() => {
+    if (confirmHostReset) {
+      setConfirmHostReset(false)
+    } else {
+      setOpen(false)
+    }
+  }, [confirmHostReset])
+
+  useOnClickOutside(containerRef, open, handleClosePopover)
+
+  useEscapeToClose(open, handleEscape)
+
+  const requestDiagnostics = useCallback((probe: boolean) => {
+    if (!sessionId || connectionStatus !== 'connected') return
+    const requestId = ++nextReqIdRef.current
+    pendingDiagRef.current = { requestId, startedAt: performance.now(), probe }
+    if (probe) {
+      setProbing(true)
+      setActionMessage(null)
+    }
+    if (diagTimerRef.current) clearTimeout(diagTimerRef.current)
+    diagTimerRef.current = setTimeout(() => {
+      if (pendingDiagRef.current?.requestId === requestId) {
+        pendingDiagRef.current = null
+        setProbing(false)
+        setActionMessage(tRef.current('Latency check timed out'))
+      }
+    }, probe ? 12_000 : 5_000)
+
+    const sent = sendMessage({
+      type: 'terminal-diagnostics-request',
+      sessionId,
+      requestId,
+      probe,
+    })
+    if (sent === false) {
+      pendingDiagRef.current = null
+      if (diagTimerRef.current) clearTimeout(diagTimerRef.current)
+      setProbing(false)
+    }
+  }, [sessionId, connectionStatus, sendMessage])
+
+  const active = open || probing || reconnecting !== null
+
+  useEffect(() => {
+    if (!active) return
+    return subscribe((message) => {
+      if (message.type === 'terminal-diagnostics') {
+        const pending = pendingDiagRef.current
+        if (!pending || pending.requestId !== message.requestId) return
+        pendingDiagRef.current = null
+        if (diagTimerRef.current) {
+          clearTimeout(diagTimerRef.current)
+          diagTimerRef.current = null
+        }
+        if (!pending.probe) {
+          const rtt = Math.max(0, Math.round(performance.now() - pending.startedAt))
+          setWsRttMs(rtt)
+        }
+        setDiagnostics(message.diagnostics)
+        setProbing(false)
+        return
+      }
+      if (message.type === 'terminal-reconnect-result') {
+        const pending = pendingReconnectRef.current
+        if (!pending || pending.requestId !== message.requestId) return
+        pendingReconnectRef.current = null
+        if (reconnectTimerRef.current) {
+          clearTimeout(reconnectTimerRef.current)
+          reconnectTimerRef.current = null
+        }
+        setReconnecting(null)
+        setConfirmHostReset(false)
+        if (message.ok) {
+          onRefreshView()
+          setActionMessage(
+            message.scope === 'host'
+              ? tRef.current('SSH master reset; reconnecting…')
+              : tRef.current('Rebuilding terminal connection…')
+          )
+        } else {
+          setActionMessage(message.error ?? tRef.current('Reconnect failed'))
+        }
+      }
+    })
+  }, [active, subscribe, onRefreshView, setWsRttMs])
+
+  // Refresh lightweight stats when opening the popover
+  useEffect(() => {
+    if (open && sessionId && connectionStatus === 'connected') {
+      requestDiagnostics(false)
+    }
+  }, [open, sessionId, connectionStatus, requestDiagnostics])
+
+  const triggerReconnect = useCallback((scope: TerminalReconnectScope) => {
+    if (!sessionId || connectionStatus !== 'connected') return
+    const requestId = ++nextReqIdRef.current
+    pendingReconnectRef.current = { requestId, scope }
+    setReconnecting(scope)
+    setActionMessage(null)
+    if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current)
+    reconnectTimerRef.current = setTimeout(() => {
+      if (pendingReconnectRef.current?.requestId === requestId) {
+        pendingReconnectRef.current = null
+        setReconnecting(null)
+        setActionMessage(tRef.current('Reconnect timed out'))
+      }
+    }, 15_000)
+
+    const sent = sendMessage({
+      type: 'terminal-reconnect',
+      sessionId,
+      requestId,
+      scope,
+    })
+    if (sent === false) {
+      pendingReconnectRef.current = null
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current)
+      setReconnecting(null)
+    }
+  }, [sessionId, connectionStatus, sendMessage])
+
+  const sessionMap = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions])
+
+  const isRemote = session?.remote === true
+  const latestSshProbe = diagnostics?.ptyProbe?.state !== 'no-socket' && diagnostics?.ptyProbe
+    ? diagnostics.ptyProbe
+    : diagnostics?.controlProbe
+
+  const dotClass = useMemo(() => {
+    if (connectionStatus === 'disconnected') return 'bg-red-400'
+    if (connectionStatus !== 'connected') return 'bg-amber-400 animate-pulse'
+    const sev = probeSeverity(latestSshProbe)
+    if (sev === 'bad') return 'bg-red-400'
+    if (sev === 'warn' || (wsRttMs !== null && wsRttMs >= 200)) return 'bg-amber-400'
+    return 'bg-emerald-400'
+  }, [connectionStatus, latestSshProbe, wsRttMs])
+
+  const chipLabel = useMemo(() => {
+    if (connectionStatus !== 'connected') {
+      return getConnectionStatusText(connectionStatus, t)
+    }
+    if (isRemote && latestSshProbe) {
+      if (latestSshProbe.ok && latestSshProbe.rttMs !== null) {
+        return `SSH ${latestSshProbe.rttMs}ms`
+      }
+      if (latestSshProbe.state === 'timeout') {
+        return t('SSH timeout')
+      }
+    }
+    if (wsRttMs !== null) {
+      return `${wsRttMs}ms`
+    }
+    return compact ? '' : t('Connected')
+  }, [connectionStatus, isRemote, latestSshProbe, wsRttMs, compact, t])
+
+  const popoverPosition = placement === 'up'
+    ? 'bottom-full right-0 mb-2'
+    : 'top-full right-0 mt-1.5'
+
+  const hostWindows = diagnostics?.hostWindows ?? []
+
+  return (
+    <div ref={containerRef} className="relative flex shrink-0 items-center">
+      <button
+        type="button"
+        data-testid="terminal-connection-chip"
+        onClick={() => setOpen((prev) => !prev)}
+        className={
+          compact
+            ? 'flex h-[32px] items-center gap-1.5 rounded-md border border-border bg-surface px-2 text-[11px] font-medium text-secondary transition-colors hover:bg-hover hover:text-primary'
+            : 'flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border bg-surface px-2 text-xs text-secondary transition-colors hover:bg-hover hover:text-primary'
+        }
+        title={t('Connection latency & refresh')}
+        aria-label={t('Connection latency & refresh')}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+      >
+        <span aria-hidden className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`} />
+        {chipLabel && <span className="tabular-nums whitespace-nowrap">{chipLabel}</span>}
+      </button>
+
+      {open && (
+        <div
+          role="dialog"
+          aria-label={t('Connection diagnostics')}
+          data-testid="terminal-connection-popover"
+          className={`absolute ${popoverPosition} z-[80] w-80 max-w-[calc(100vw-16px)] rounded-lg border border-border bg-elevated p-3 text-xs text-primary shadow-xl`}
+        >
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
+              <span className="truncate font-medium text-primary">
+                {isRemote && session?.host
+                  ? t('SSH · {host}', { host: session.host })
+                  : t('Local connection')}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false)
+                setConfirmHostReset(false)
+              }}
+              className="flex h-6 w-6 items-center justify-center rounded text-muted hover:bg-hover hover:text-primary"
+              aria-label={t('Close')}
+            >
+              <XCloseIcon width={ICON_SIZE.pill} height={ICON_SIZE.pill} />
+            </button>
+          </div>
+
+          {/* Metrics */}
+          <div className="space-y-1.5 rounded-md border border-border bg-surface p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-secondary">{t('Browser ↔ Server')}</span>
+              <span className="font-mono tabular-nums text-primary" data-testid="diag-ws-rtt">
+                {connectionStatus !== 'connected'
+                  ? getConnectionStatusText(connectionStatus, t)
+                  : wsRttMs !== null ? `${wsRttMs} ms` : '—'}
+              </span>
+            </div>
+
+            {isRemote && (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-secondary">{t('SSH Control (ctl)')}</span>
+                  <span className="font-mono tabular-nums text-primary" data-testid="diag-ctl-probe">
+                    {probing ? t('Testing…') : formatProbe(diagnostics?.controlProbe, t)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-secondary">{t('SSH Terminal (pty)')}</span>
+                  <span className="font-mono tabular-nums text-primary" data-testid="diag-pty-probe">
+                    {diagnostics?.ptyMultiplex === false
+                      ? t('Dedicated (no mux probe)')
+                      : probing ? t('Testing…') : formatProbe(diagnostics?.ptyProbe, t)}
+                  </span>
+                </div>
+                {diagnostics?.remote && (
+                  <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-1.5">
+                    <span className="text-secondary">{t('Host active pool')}</span>
+                    <span className="font-mono tabular-nums text-primary" data-testid="diag-host-pool">
+                      {t('{count} windows · {rate}', {
+                        count: diagnostics.hostPooledCount ?? 0,
+                        rate: formatRate(diagnostics.hostOutputBytesPerSec),
+                      })}
+                    </span>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          {/* Per-window traffic breakdown for remote host */}
+          {isRemote && hostWindows.length > 0 && (
+            <div className="mt-2 max-h-28 space-y-1 overflow-y-auto rounded-md border border-border/70 bg-surface/60 px-2.5 py-1.5">
+              {hostWindows.map((win) => {
+                const matched = sessionMap.get(win.sessionId)
+                const label = matched
+                  ? getSessionDisplayName(matched, sessionOrgMap[matched.id])
+                  : win.tmuxWindow
+                const isCurrent = win.sessionId === session?.id
+                return (
+                  <div key={win.sessionId} className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className={`truncate ${isCurrent ? 'font-medium text-primary' : 'text-secondary'}`}>
+                      {label}{isCurrent ? ` (${t('current')})` : ''}
+                    </span>
+                    <span className="shrink-0 font-mono tabular-nums text-muted">
+                      {formatRate(win.outputBytesPerSec)}
+                      {win.subscribers === 0 && win.idleMs !== null
+                        ? ` · ${t('idle {s}s', { s: Math.floor(win.idleMs / 1000) })}`
+                        : ''}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+
+          {actionMessage && (
+            <p className="mt-2 text-[11px] text-secondary" role="status">
+              {actionMessage}
+            </p>
+          )}
+
+          {/* Actions */}
+          <div className="mt-2.5 flex flex-col gap-1.5">
+            {session && (
+              <button
+                type="button"
+                data-testid="connection-test-latency"
+                disabled={connectionStatus !== 'connected' || probing || reconnecting !== null}
+                onClick={() => requestDiagnostics(isRemote)}
+                className="flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-2.5 font-medium text-primary transition-colors hover:bg-hover disabled:opacity-50"
+              >
+                {probing ? (
+                  <SpinnerIcon width={ICON_SIZE.pill} height={ICON_SIZE.pill} className="animate-spin" />
+                ) : (
+                  <RefreshCcw01Icon width={ICON_SIZE.pill} height={ICON_SIZE.pill} />
+                )}
+                {probing ? t('Testing latency…') : t('Test latency')}
+              </button>
+            )}
+
+            {session && (
+              <button
+                type="button"
+                data-testid="connection-refresh-view"
+                disabled={connectionStatus !== 'connected' || reconnecting !== null}
+                onClick={() => {
+                  onRefreshView()
+                  setActionMessage(t('Refreshing terminal view…'))
+                }}
+                className="flex h-8 w-full items-center justify-between rounded-md border border-border bg-surface px-2.5 text-left transition-colors hover:bg-hover disabled:opacity-50"
+              >
+                <span className="font-medium text-primary">{t('Refresh view')}</span>
+                <span className="text-[11px] text-muted">{t('Re-attach only')}</span>
+              </button>
+            )}
+
+            {isRemote && session && (
+              <button
+                type="button"
+                data-testid="connection-rebuild-terminal"
+                disabled={connectionStatus !== 'connected' || reconnecting !== null}
+                onClick={() => triggerReconnect('window')}
+                className="flex h-8 w-full items-center justify-between rounded-md border border-border bg-surface px-2.5 text-left transition-colors hover:bg-hover disabled:opacity-50"
+              >
+                <span className="flex items-center gap-1.5 font-medium text-primary">
+                  {reconnecting === 'window' && (
+                    <SpinnerIcon width={ICON_SIZE.pill} height={ICON_SIZE.pill} className="animate-spin" />
+                  )}
+                  {t('Rebuild terminal')}
+                </span>
+                <span className="text-[11px] text-muted">{t('This window only')}</span>
+              </button>
+            )}
+
+            {isRemote && session && diagnostics?.canResetHost && (
+              !confirmHostReset ? (
+                <button
+                  type="button"
+                  data-testid="connection-reset-host"
+                  disabled={connectionStatus !== 'connected' || reconnecting !== null}
+                  onClick={() => setConfirmHostReset(true)}
+                  className="flex h-8 w-full items-center justify-between rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 text-left text-approval transition-colors hover:bg-amber-500/20 disabled:opacity-50"
+                >
+                  <span className="font-medium">{t('Reset host SSH')}</span>
+                  <span className="text-[11px] opacity-80">{t('All windows on host')}</span>
+                </button>
+              ) : (
+                <div
+                  data-testid="connection-reset-host-confirm-box"
+                  className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-[11px]"
+                >
+                  <div className="flex items-start gap-1.5 text-approval">
+                    <AlertTriangleIcon width={ICON_SIZE.pill} height={ICON_SIZE.pill} className="mt-0.5 shrink-0" />
+                    <span>
+                      {t('Resetting SSH on {host} will reconnect {count} active window(s). Running tmux processes are not killed.', {
+                        host: session.host ?? '',
+                        count: diagnostics.hostPooledCount ?? 1,
+                      })}
+                    </span>
+                  </div>
+                  <div className="mt-2 flex justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmHostReset(false)}
+                      className="rounded border border-border bg-surface px-2 py-1 text-secondary hover:bg-hover hover:text-primary"
+                    >
+                      {t('Cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="connection-reset-host-confirm"
+                      disabled={reconnecting !== null}
+                      onClick={() => triggerReconnect('host')}
+                      className="flex items-center gap-1 rounded bg-amber-500 px-2 py-1 font-medium text-black hover:bg-amber-400 disabled:opacity-50"
+                    >
+                      {reconnecting === 'host' && (
+                        <SpinnerIcon width={ICON_SIZE.pill} height={ICON_SIZE.pill} className="animate-spin" />
+                      )}
+                      {t('Confirm reset')}
+                    </button>
+                  </div>
+                </div>
+              )
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

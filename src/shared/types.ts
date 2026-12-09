@@ -136,6 +136,42 @@ export interface DirectoryErrorResponse {
   message: string
 }
 
+export interface RemoteChannelProbe {
+  ok: boolean
+  rttMs: number | null
+  state: 'ok' | 'no-socket' | 'timeout' | 'error'
+  error?: string
+}
+
+export interface RemoteWindowDiagnostic {
+  sessionId: string
+  tmuxWindow: string
+  subscribers: number
+  outputBytesPerSec: number
+  lastOutputAgeMs: number | null
+  idleMs: number | null
+}
+
+export interface TerminalDiagnostics {
+  sessionId: string
+  remote: boolean
+  host?: string
+  ptyMultiplex?: boolean
+  pooled?: boolean
+  subscribers?: number
+  outputBytesPerSec?: number
+  lastOutputAgeMs?: number | null
+  hostPooledCount?: number
+  hostOutputBytesPerSec?: number
+  hostWindows?: RemoteWindowDiagnostic[]
+  canResetHost?: boolean
+  controlProbe?: RemoteChannelProbe
+  ptyProbe?: RemoteChannelProbe
+  measuredAt: number
+}
+
+export type TerminalReconnectScope = 'window' | 'host'
+
 export type ServerMessage = (
   | { type: 'terminal-lease'; token: string }
   | { type: 'terminal-overload' }
@@ -207,6 +243,22 @@ export type ServerMessage = (
       altScreen?: boolean
       captureMs?: number
     }
+  | {
+      type: 'terminal-diagnostics'
+      requestId: number
+      diagnostics: TerminalDiagnostics
+    }
+  | {
+      type: 'terminal-reconnect-result'
+      requestId: number
+      sessionId: string
+      scope: TerminalReconnectScope
+      ok: boolean
+      affectedSessions: number
+      controlReset?: boolean
+      ptyReset?: boolean
+      error?: string
+    }
 ) & { attachId?: number; outputSeq?: number }
 
 export interface WakeError {
@@ -237,6 +289,8 @@ export type ClientMessage = (
   | { type: 'tmux-cancel-copy-mode'; sessionId: string }
   | { type: 'tmux-check-copy-mode'; sessionId: string }
   | { type: 'terminal-snapshot-request'; sessionId: string; requestId: number }
+  | { type: 'terminal-diagnostics-request'; sessionId: string; requestId: number; probe?: boolean }
+  | { type: 'terminal-reconnect'; sessionId: string; requestId: number; scope: TerminalReconnectScope }
   | { type: 'session-wake'; sessionId: string }
   | { type: 'session-hibernate'; sessionId: string }
   | { type: 'session-move-to-history'; sessionId: string }

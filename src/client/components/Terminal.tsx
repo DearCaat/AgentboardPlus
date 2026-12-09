@@ -24,6 +24,7 @@ import { formatRelativeTime } from '../utils/time'
 import { getPathLeaf } from '../utils/sessionLabel'
 import { getConnectionStatusText, getStatusText, statusClass } from '../utils/sessionStatus'
 import SessionRail from './SessionRail'
+import ConnectionMenu from './ConnectionMenu'
 import TerminalControls from './TerminalControls'
 import TerminalSnapshotLayer from './TerminalSnapshotLayer'
 import { shouldRejoinWrapped, useOpenSelectText, useTerminalSnapshot } from '../hooks/useTerminalSnapshot'
@@ -1373,6 +1374,18 @@ export default function Terminal({
         </div>
 
         <div className="flex shrink-0 items-center gap-[4px]">
+          {session && (
+            <ConnectionMenu
+              session={session}
+              sessions={sessions}
+              connectionStatus={connectionStatus}
+              sendMessage={sendMessage}
+              subscribe={subscribe}
+              onRefreshView={retryAttach}
+              placement="down"
+              compact
+            />
+          )}
 
           {/* New session button - mobile only (desktop has it in header) */}
           <button
@@ -1704,6 +1717,10 @@ export default function Terminal({
         selectionReady={!!pendingClipboardOffer}
         onCopySelection={copyPendingClipboardOffer}
         onDismissSelection={dismissPendingClipboardOffer}
+        sessions={drawerSessions ?? sessions}
+        sendMessage={sendMessage}
+        subscribe={subscribe}
+        onRefreshView={retryAttach}
       />
 
       {/* Mobile control strip */}

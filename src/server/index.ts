@@ -119,7 +119,7 @@ import {
   isValidTmuxTarget,
 } from './validators'
 import { RemoteSessionPoller, buildRemoteSessionId, isEmptyRemoteTmux } from './remoteSessions'
-import { remoteSshOptions } from './sshOptions'
+import { isRemoteSshMultiplexEnabled, probeRemoteSshChannel, remoteSshOptions, resetRemoteSshControlMaster } from './sshOptions'
 import { normalizePaneStartCommand } from './agentDetection'
 import { generateSessionName } from './nameGenerator'
 import { shellQuote } from './shellQuote'
@@ -3834,6 +3834,12 @@ function handleMessage(
     case 'terminal-snapshot-request':
       fireAndForget(handleSnapshotRequest(message.sessionId, message.requestId, ws), 'handleSnapshotRequest')
       return
+    case 'terminal-diagnostics-request':
+      fireAndForget(handleDiagnosticsRequest(message.sessionId, message.requestId, message.probe === true, access.role === 'admin', ws), 'handleDiagnosticsRequest')
+      return
+    case 'terminal-reconnect':
+      fireAndForget(handleTerminalReconnect(message.sessionId, message.requestId, message.scope, access.role === 'admin', ws), 'handleTerminalReconnect')
+      return
     case 'session-wake':
       handleSessionWake(message, ws)
       return
@@ -3857,6 +3863,95 @@ function resolveCopyModeTarget(
     return ws.data.currentTmuxTarget
   }
   return session.tmuxWindow
+}
+
+async function handleDiagnosticsRequest(
+  sessionId: string,
+  requestId: number,
+  probe: boolean,
+  canResetHost: boolean,
+  ws: ServerWebSocket<WSData>,
+) {
+  if (!isValidSessionId(sessionId) || !Number.isSafeInteger(requestId)) return
+  const session = registry.get(sessionId)
+  if (!session || !session.remote || !session.host) {
+    send(ws, {
+      type: 'terminal-diagnostics',
+      requestId,
+      diagnostics: { sessionId, remote: false, measuredAt: Date.now() },
+    })
+    return
+  }
+  const host = session.host
+  const diagnostics = {
+    sessionId,
+    remote: true,
+    host,
+    ptyMultiplex: isRemoteSshMultiplexEnabled('pty'),
+    canResetHost,
+    measuredAt: Date.now(),
+    ...(probe ? {
+      controlProbe: await probeRemoteSshChannel(host, 'control'),
+      ptyProbe: await probeRemoteSshChannel(host, 'pty'),
+    } : {}),
+  }
+  send(ws, { type: 'terminal-diagnostics', requestId, diagnostics })
+}
+
+async function handleTerminalReconnect(
+  sessionId: string,
+  requestId: number,
+  scope: 'window' | 'host',
+  isAdmin: boolean,
+  ws: ServerWebSocket<WSData>,
+) {
+  if (!isValidSessionId(sessionId) || !Number.isSafeInteger(requestId)) return
+  if (scope !== 'window' && scope !== 'host') return
+  if (scope === 'host' && !isAdmin) {
+    send(ws, { type: 'error', message: 'This token cannot access that action' })
+    return
+  }
+  const session = registry.get(sessionId)
+  if (!session || !session.remote || !session.host) {
+    send(ws, {
+      type: 'terminal-reconnect-result',
+      requestId,
+      sessionId,
+      scope,
+      ok: false,
+      affectedSessions: 0,
+      error: 'Not a remote session',
+    })
+    return
+  }
+  if (ws.data.terminal && ws.data.currentSessionId === sessionId) {
+    const old = ws.data.terminal
+    ws.data.terminal = null
+    ws.data.terminalHost = null
+    await old.dispose().catch(() => {})
+  }
+  if (scope === 'host') {
+    const res = await resetRemoteSshControlMaster(session.host, undefined, undefined, { forcePty: true })
+    send(ws, {
+      type: 'terminal-reconnect-result',
+      requestId,
+      sessionId,
+      scope,
+      ok: true,
+      affectedSessions: 1,
+      controlReset: res.controlReset,
+      ptyReset: res.ptyReset,
+    })
+    return
+  }
+  send(ws, {
+    type: 'terminal-reconnect-result',
+    requestId,
+    sessionId,
+    scope,
+    ok: true,
+    affectedSessions: 1,
+  })
 }
 
 async function handleRemoteCreate(

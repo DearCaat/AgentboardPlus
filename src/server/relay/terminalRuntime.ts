@@ -9,19 +9,20 @@ import { config } from '../config'
 import { logger } from '../logger'
 import { createTerminalProxy, SshTerminalProxy, TerminalProxyError } from '../terminal'
 import type { ITerminalProxy, TerminalProxyOptions } from '../terminal'
-import type { ClientMessage, TerminalErrorCode } from '../../shared/types'
+import type { ClientMessage, RemoteWindowDiagnostic, TerminalDiagnostics, TerminalErrorCode, TerminalReconnectScope } from '../../shared/types'
 import { isValidSessionId, isValidTmuxTarget } from '../validators'
 import { armRelayClipboard, startRelayClipboard, stopRelayClipboard } from './terminalRuntimeClipboard'
 import { cancelTerminalCopyMode, captureTerminalScreen, checkTerminalCopyMode, runTerminalTmux } from './terminalRuntimeCommands'
-import { remoteSshOptions } from '../sshOptions'
+import { isRemoteSshMultiplexEnabled, probeRemoteSshChannel, remoteSshOptions, resetRemoteSshControlMaster } from '../sshOptions'
 import { matchesAttach, matchesTerminalIdentity, terminalIdentity, sendTerminal, type TerminalMessage, type TerminalPeer, type TerminalRuntimeOptions, type TerminalIdentity } from './terminalRuntimeTypes'
 export { createTerminalPeerData } from './terminalRuntimeTypes'
 export type { TerminalPeer, TerminalPeerData, TerminalRuntimeOptions } from './terminalRuntimeTypes'
 
 const COMMANDS = new Set(['terminal-attach', 'terminal-detach', 'terminal-input', 'terminal-paste', 'terminal-resize', 'tmux-cancel-copy-mode', 'tmux-check-copy-mode'])
-const DEFAULT_REMOTE_IDLE_TTL_MS = 86_400_000
+const DEFAULT_REMOTE_IDLE_TTL_MS = 300_000
 const DEFAULT_REMOTE_POOL_MAX = 64
 const REMOTE_HEADLESS_SCROLLBACK = 1000
+const OUTPUT_RATE_WINDOW_S = 5
 
 function readPositiveEnvMs(name: string, fallback: number): number {
   const value = Number(process.env[name])
@@ -39,6 +40,11 @@ interface RemoteScreen {
   acceptsOutput: boolean
 }
 
+interface OutputBucket {
+  sec: number
+  bytes: number
+}
+
 interface OpenRemoteTerminal {
   key: string
   identity: TerminalIdentity
@@ -47,7 +53,36 @@ interface OpenRemoteTerminal {
   started: Promise<void>
   subscribers: Set<TerminalPeer>
   idleSince: number | null
+  lastOutputAt: number | null
+  outputBuckets: OutputBucket[]
   disposed: boolean
+}
+
+function createOutputBuckets(): OutputBucket[] {
+  return Array.from({ length: OUTPUT_RATE_WINDOW_S }, () => ({ sec: -1, bytes: 0 }))
+}
+
+function recordOutputBytes(entry: OpenRemoteTerminal, bytes: number, now = performance.now()): void {
+  const sec = Math.floor(now / 1000)
+  const slot = entry.outputBuckets[sec % OUTPUT_RATE_WINDOW_S]!
+  if (slot.sec !== sec) {
+    slot.sec = sec
+    slot.bytes = 0
+  }
+  slot.bytes += bytes
+  entry.lastOutputAt = now
+}
+
+function measureOutputBytesPerSec(entry: OpenRemoteTerminal, now = performance.now()): number {
+  const currentSec = Math.floor(now / 1000)
+  const minSec = currentSec - OUTPUT_RATE_WINDOW_S + 1
+  let total = 0
+  for (const slot of entry.outputBuckets) {
+    if (slot.sec >= minSec && slot.sec <= currentSec) {
+      total += slot.bytes
+    }
+  }
+  return Math.round(total / OUTPUT_RATE_WINDOW_S)
 }
 
 export class TerminalRuntime {
@@ -75,6 +110,131 @@ export class TerminalRuntime {
 
   getRemotePoolSize(): number {
     return this.remotePool.size
+  }
+
+  async getRemoteDiagnostics(
+    sessionId: string,
+    opts: {
+      probe?: boolean
+      canResetHost?: boolean
+      canSeeSession?: (session: TerminalSession) => boolean
+    } = {},
+  ): Promise<TerminalDiagnostics> {
+    const now = performance.now()
+    const session = this.options.getSession(sessionId)
+    if (!session || !session.remote || !session.host) {
+      return {
+        sessionId,
+        remote: false,
+        measuredAt: Date.now(),
+      }
+    }
+
+    const host = session.host
+    const entry = this.remotePool.get(sessionId)
+    const hostWindows: RemoteWindowDiagnostic[] = []
+    let hostOutputBytesPerSec = 0
+    for (const candidate of this.remotePool.values()) {
+      if (candidate.disposed || candidate.identity.host !== host) continue
+      const candidateSession = this.options.getSession(candidate.identity.sessionId)
+      if (opts.canSeeSession && (!candidateSession || !opts.canSeeSession(candidateSession))) continue
+      const bps = measureOutputBytesPerSec(candidate, now)
+      hostOutputBytesPerSec += bps
+      hostWindows.push({
+        sessionId: candidate.identity.sessionId,
+        tmuxWindow: candidate.identity.target,
+        subscribers: candidate.subscribers.size,
+        outputBytesPerSec: bps,
+        lastOutputAgeMs: candidate.lastOutputAt === null ? null : Math.max(0, Math.round(now - candidate.lastOutputAt)),
+        idleMs: candidate.idleSince === null ? null : Math.max(0, Math.round(now - candidate.idleSince)),
+      })
+    }
+    hostWindows.sort((a, b) => b.outputBytesPerSec - a.outputBytesPerSec || b.subscribers - a.subscribers)
+
+    const result: TerminalDiagnostics = {
+      sessionId,
+      remote: true,
+      host,
+      ptyMultiplex: isRemoteSshMultiplexEnabled('pty'),
+      pooled: Boolean(entry && !entry.disposed),
+      subscribers: entry && !entry.disposed ? entry.subscribers.size : 0,
+      outputBytesPerSec: entry && !entry.disposed ? measureOutputBytesPerSec(entry, now) : 0,
+      lastOutputAgeMs: entry && !entry.disposed && entry.lastOutputAt !== null
+        ? Math.max(0, Math.round(now - entry.lastOutputAt))
+        : null,
+      hostPooledCount: hostWindows.length,
+      hostOutputBytesPerSec,
+      hostWindows,
+      canResetHost: opts.canResetHost === true,
+      measuredAt: Date.now(),
+    }
+
+    if (opts.probe) {
+      const probeFn = this.options.probeSsh ?? ((targetHost, channel) => probeRemoteSshChannel(targetHost, channel))
+      const [controlProbe, ptyProbe] = await Promise.all([
+        probeFn(host, 'control'),
+        probeFn(host, 'pty'),
+      ])
+      result.controlProbe = controlProbe
+      result.ptyProbe = ptyProbe
+      result.measuredAt = Date.now()
+    }
+
+    return result
+  }
+
+  async reconnectRemote(
+    sessionId: string,
+    scope: TerminalReconnectScope,
+    opts: { initiatorPeer?: TerminalPeer | null } = {},
+  ): Promise<{ ok: boolean; affectedSessions: number; controlReset?: boolean; ptyReset?: boolean; error?: string }> {
+    const session = this.options.getSession(sessionId)
+    if (!session || !session.remote || !session.host) {
+      return { ok: false, affectedSessions: 0, error: 'Not a remote session' }
+    }
+
+    if (scope === 'window') {
+      const entry = this.remotePool.get(sessionId)
+      if (!entry || entry.disposed) {
+        return { ok: true, affectedSessions: 0 }
+      }
+      await this.retireRemoteEntry(entry, undefined, {
+        retryableNotice: 'Remote terminal reconnecting',
+        skipPeer: opts.initiatorPeer ?? null,
+      })
+      logger.info('remote_terminal_reconnected', { sessionId, host: session.host, scope: 'window' })
+      return { ok: true, affectedSessions: 1 }
+    }
+
+    const host = session.host
+    const hostEntries = Array.from(this.remotePool.values()).filter(
+      entry => !entry.disposed && entry.identity.host === host,
+    )
+    await Promise.allSettled(
+      hostEntries.map(entry =>
+        this.retireRemoteEntry(entry, undefined, {
+          retryableNotice: 'Remote SSH connection reset',
+          skipPeer: opts.initiatorPeer ?? null,
+        }),
+      ),
+    )
+    const resetFn = this.options.resetHostSsh ??
+      ((targetHost, resetOpts) => resetRemoteSshControlMaster(targetHost, undefined, undefined, resetOpts))
+    const resetResult = await resetFn(host, { forcePty: true })
+    logger.warn('remote_terminal_reconnected', {
+      sessionId,
+      host,
+      scope: 'host',
+      affectedSessions: hostEntries.length,
+      controlReset: resetResult.controlReset,
+      ptyReset: resetResult.ptyReset,
+    })
+    return {
+      ok: true,
+      affectedSessions: hostEntries.length,
+      controlReset: resetResult.controlReset,
+      ptyReset: resetResult.ptyReset,
+    }
   }
 
   handle(peer: TerminalPeer, message: TerminalMessage): boolean {
@@ -228,7 +388,11 @@ export class TerminalRuntime {
     }
   }
 
-  private retireRemoteEntry(remote: OpenRemoteTerminal, notifyReason?: string): Promise<void> {
+  private retireRemoteEntry(
+    remote: OpenRemoteTerminal,
+    notifyReason?: string,
+    opts?: { retryableNotice?: string; skipPeer?: TerminalPeer | null },
+  ): Promise<void> {
     if (remote.disposed) {
       return this.retiringPool.get(remote.key) ?? Promise.resolve()
     }
@@ -245,7 +409,12 @@ export class TerminalRuntime {
         subscriber.data.terminal = null
         subscriber.data.terminalHost = null
         this.suspend(subscriber)
-        if (notifyReason) this.invalid(subscriber, remote.identity.sessionId, notifyReason)
+        if (subscriber === opts?.skipPeer) continue
+        if (notifyReason) {
+          this.invalid(subscriber, remote.identity.sessionId, notifyReason)
+        } else if (opts?.retryableNotice) {
+          this.error(subscriber, remote.identity.sessionId, new TerminalProxyError('ERR_TMUX_ATTACH_FAILED', opts.retryableNotice, true), 'ERR_TMUX_ATTACH_FAILED')
+        }
       }
     }
     const task = Promise.resolve(remote.proxy.dispose())
@@ -331,6 +500,7 @@ export class TerminalRuntime {
       onData: data => {
         const entry = getEntry()
         if (!entry || entry.disposed || !screen.acceptsOutput) return
+        recordOutputBytes(entry, Buffer.byteLength(data))
         screen.terminal.write(data, () => {
           if (entry.disposed) return
           for (const subscriber of Array.from(entry.subscribers)) {
@@ -465,6 +635,8 @@ export class TerminalRuntime {
         started: startup,
         subscribers: new Set(),
         idleSince: performance.now(),
+        lastOutputAt: null,
+        outputBuckets: createOutputBuckets(),
         disposed: false,
       }
       this.remotePool.set(session.id, opened)

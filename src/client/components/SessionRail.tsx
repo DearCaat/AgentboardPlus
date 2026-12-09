@@ -12,7 +12,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { AgentSession, Session } from '@shared/types'
+import type { AgentSession, SendClientMessage, Session, SubscribeServerMessage } from '@shared/types'
 import type { ConnectionStatus } from '../stores/sessionStore'
 import { useRemoteSessionId } from '../hooks/useRemoteSessionId'
 import { useSettingsStore } from '../stores/settingsStore'
@@ -26,6 +26,7 @@ import { getConnectionStatusText, getStatusText, statusClass } from '../utils/se
 import ProjectBadge from './ProjectBadge'
 import HostBadge from './HostBadge'
 import { PrChips } from './PrChips'
+import ConnectionMenu from './ConnectionMenu'
 import ContextMenu, { type ContextMenuEntry } from './ContextMenu'
 import {
   ArrowDownIcon,
@@ -73,6 +74,10 @@ interface SessionRailProps {
   selectionReady: boolean
   onCopySelection: () => void
   onDismissSelection: () => void
+  sessions?: Session[]
+  sendMessage?: SendClientMessage
+  subscribe?: SubscribeServerMessage
+  onRefreshView?: () => void
 }
 
 const segmentButton =
@@ -139,6 +144,10 @@ export default function SessionRail({
   selectionReady,
   onCopySelection,
   onDismissSelection,
+  sessions = [],
+  sendMessage,
+  subscribe,
+  onRefreshView,
 }: SessionRailProps) {
   const t = useTranslation()
   const locale = useLocale((s) => s.locale)
@@ -567,8 +576,20 @@ export default function SessionRail({
         ) : null}
         {hasTransients && <Divider />}
 
-        {connectionStatus !== 'connected' && (
-          <span className="text-xs text-approval">{getConnectionStatusText(connectionStatus, t)}</span>
+        {sendMessage && subscribe && onRefreshView ? (
+          <ConnectionMenu
+            session={session}
+            sessions={sessions}
+            connectionStatus={connectionStatus}
+            sendMessage={sendMessage}
+            subscribe={subscribe}
+            onRefreshView={onRefreshView}
+            placement="up"
+          />
+        ) : (
+          connectionStatus !== 'connected' && (
+            <span className="text-xs text-approval">{getConnectionStatusText(connectionStatus, t)}</span>
+          )
         )}
 
         {hibernatingSession && (

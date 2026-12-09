@@ -89,11 +89,13 @@ export function canUseSession(access: BoardAccess, session: SessionHost) {
 const terminalActions = new Set<ClientMessage['type']>([
   'terminal-attach', 'terminal-detach', 'terminal-input', 'terminal-paste', 'terminal-resize',
   'tmux-cancel-copy-mode', 'tmux-check-copy-mode', 'terminal-snapshot-request',
+  'terminal-diagnostics-request', 'terminal-reconnect',
 ])
 
 export function canSendBoardMessage(access: BoardAccess, message: ClientMessage, findSession: (id: string) => SessionHost | undefined) {
   if (access.role === 'admin') return true
   if (message.type === 'ping' || message.type === 'terminal-resume' || message.type === 'terminal-ack') return true
+  if (message.type === 'terminal-reconnect' && message.scope === 'host') return false
   if (!terminalActions.has(message.type) || !('sessionId' in message) || typeof message.sessionId !== 'string') return false
   const session = findSession(message.sessionId)
   return !!session && canUseSession(access, session)
@@ -112,9 +114,14 @@ export function visibleBoardMessage(access: BoardAccess, message: ServerMessage,
     case 'terminal-paste-result':
     case 'terminal-error':
     case 'terminal-snapshot':
+    case 'terminal-reconnect-result':
     case 'clipboard-offer':
     case 'tmux-copy-mode-status': {
       const session = message.sessionId ? findSession(message.sessionId) : undefined
+      return session && canUseSession(access, session) ? message : undefined
+    }
+    case 'terminal-diagnostics': {
+      const session = findSession(message.diagnostics.sessionId)
       return session && canUseSession(access, session) ? message : undefined
     }
     case 'pong':

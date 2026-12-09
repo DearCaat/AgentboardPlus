@@ -27,6 +27,8 @@ type StatusListener = (
   connectionEpoch: number
 ) => void
 
+type RttListener = (rttMs: number | null) => void
+
 const WS_STATES = ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'] as const
 
 /** How long to wait for a WebSocket to reach OPEN before giving up. */
@@ -95,6 +97,7 @@ export class WebSocketManager {
   private ws: WebSocket | null = null
   private listeners = new Set<MessageListener>()
   private statusListeners = new Set<StatusListener>()
+  private rttListeners = new Set<RttListener>()
   private status: ConnectionStatus = 'connecting'
   private error: string | null = null
   private reconnectAttempts = 0
@@ -117,6 +120,8 @@ export class WebSocketManager {
   private lastMessageAt: number | null = null
   private lastPongSeq: number | null = null
   private lastPingAt: number | null = null
+  private lastPingPerfMs: number | null = null
+  private wsRttMs: number | null = null
   private lastMessageType: string | null = null
   private pingSeq = 0
   private connectionEpoch = 0
@@ -210,6 +215,7 @@ export class WebSocketManager {
     this.lastMessageAt = null
     this.lastPongSeq = null
     this.lastPingAt = null
+    this.lastPingPerfMs = null
     this.lastMessageType = null
     this.lastConnectTs = Date.now()
     this.leakedSockets.add(ws)
@@ -323,6 +329,10 @@ export class WebSocketManager {
           this.lastPongSeq = parsed.seq ?? null
           clientLog('ws_pong_received', { receivedSeq: parsed.seq, matchesPendingPing: parsed.seq === this.pingSeq, ...this.wsSnap() })
           if (parsed.seq === this.pingSeq) {
+            if (this.lastPingPerfMs !== null) {
+              this.setWsRttMs(Math.max(0, Math.round(performance.now() - this.lastPingPerfMs)))
+              this.lastPingPerfMs = null
+            }
             this.clearPongTimer()
             // If we were waiting for a verification pong, the socket is
             // confirmed alive — cancel the verify timeout and resume normal
@@ -541,6 +551,7 @@ export class WebSocketManager {
       this.ws.send(JSON.stringify(message))
       if (message.type === 'ping') {
         this.lastPingAt = Date.now()
+        this.lastPingPerfMs = performance.now()
         clientLog('ws_ping_sent', this.wsSnap())
       }
       if (message.type === 'terminal-ack') this.recordOverloadRecovery()
@@ -568,8 +579,18 @@ export class WebSocketManager {
     return () => this.statusListeners.delete(listener)
   }
 
+  subscribeRtt(listener: RttListener) {
+    this.rttListeners.add(listener)
+    listener(this.wsRttMs)
+    return () => this.rttListeners.delete(listener)
+  }
+
   getStatus() {
     return this.status
+  }
+
+  getWsRttMs() {
+    return this.wsRttMs
   }
 
   getConnectionEpoch() {
@@ -835,10 +856,18 @@ export class WebSocketManager {
     if (status !== 'connected') {
       this.readyAttachId = null
       this.overloadProgressSince = null
+      this.lastPingPerfMs = null
+      this.setWsRttMs(null)
     }
     this.status = status
     this.error = error
     this.statusListeners.forEach((listener) => listener(status, error, this.connectionEpoch))
+  }
+
+  private setWsRttMs(rttMs: number | null) {
+    if (this.wsRttMs === rttMs) return
+    this.wsRttMs = rttMs
+    this.rttListeners.forEach((listener) => listener(rttMs))
   }
 
   private recordOverloadRecovery() {
@@ -997,6 +1026,9 @@ export function useWebSocket() {
   const setConnectionState = useSessionStore(
     (state) => state.setConnectionState
   )
+  const setWsRttMs = useSessionStore(
+    (state) => state.setWsRttMs
+  )
 
   useEffect(() => {
     manager.connect()
@@ -1008,12 +1040,16 @@ export function useWebSocket() {
       // was in Zustand, causing two renders and a double terminal-attach.
       setConnectionState(nextStatus, error, nextConnectionEpoch)
     })
+    const unsubscribeRtt = manager.subscribeRtt((rttMs) => {
+      setWsRttMs(rttMs)
+    })
 
     return () => {
       unsubscribe()
+      unsubscribeRtt()
       manager.stopLifecycleListeners()
     }
-  }, [setConnectionState])
+  }, [setConnectionState, setWsRttMs])
 
   const sendMessage = useMemo<SendClientMessage>(
     () => (message) => manager.send(message),

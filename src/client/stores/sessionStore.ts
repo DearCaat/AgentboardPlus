@@ -66,6 +66,7 @@ interface SessionState {
   connectionStatus: ConnectionStatus
   connectionError: string | null
   connectionEpoch: number
+  wsRttMs: number | null
   setSessions: (sessions: Session[]) => void
   setAgentSessions: (
     active: AgentSession[],
@@ -80,6 +81,7 @@ interface SessionState {
   setConnectionStatus: (status: ConnectionStatus) => void
   setConnectionError: (error: string | null) => void
   setConnectionState: (status: ConnectionStatus, error: string | null, epoch: number) => void
+  setWsRttMs: (rttMs: number | null) => void
   remoteAllowControl: boolean
   setRemoteAllowControl: (value: boolean) => void
   remoteAllowAttach: boolean
@@ -116,6 +118,7 @@ export const useSessionStore = create<SessionState>()(
       connectionStatus: 'connecting',
       connectionError: null,
       connectionEpoch: 0,
+      wsRttMs: null,
       remoteAllowControl: false,
       remoteAllowAttach: false,
       hostLabel: null,
@@ -225,9 +228,18 @@ export const useSessionStore = create<SessionState>()(
           selectedHibernatingSessionId: sessionId,
           ...(sessionId !== null ? { selectedSessionId: null } : {}),
         }),
-      setConnectionStatus: (status) => set({ connectionStatus: status }),
+      setConnectionStatus: (status) => set((state) => ({
+        connectionStatus: status,
+        wsRttMs: status === 'connected' ? state.wsRttMs : null,
+      })),
       setConnectionError: (error) => set({ connectionError: error }),
-      setConnectionState: (status, error, epoch) => set({ connectionStatus: status, connectionError: error, connectionEpoch: epoch }),
+      setConnectionState: (status, error, epoch) => set((state) => ({
+        connectionStatus: status,
+        connectionError: error,
+        connectionEpoch: epoch,
+        wsRttMs: status === 'connected' ? state.wsRttMs : null,
+      })),
+      setWsRttMs: (wsRttMs) => set({ wsRttMs }),
       setRemoteAllowControl: (value) => set({ remoteAllowControl: value }),
       setRemoteAllowAttach: (value) => set({ remoteAllowAttach: value }),
       setHostLabel: (value) => set({ hostLabel: value }),

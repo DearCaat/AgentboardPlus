@@ -1,7 +1,8 @@
 import type { TerminalSession } from './protocol'
 /** Stable terminal state belongs to a relay lease, not its current WebSocket. */
-import type { ClientMessage, ServerMessage } from '../../shared/types'
+import type { ClientMessage, RemoteChannelProbe, ServerMessage } from '../../shared/types'
 import { CopyModeQuery } from '../copyModeQuery'
+import type { SshChannelKind } from '../sshOptions'
 import type { ITerminalProxy, TerminalProxyOptions } from '../terminal'
 
 export type AttachId = number
@@ -53,6 +54,8 @@ export interface TerminalRuntimeOptions {
   capture?: (target: string, host?: string) => Promise<string | null>
   cancelCopyMode?: (peer: TerminalPeer, session: TerminalSession) => Promise<void>
   checkCopyMode?: (peer: TerminalPeer, session: TerminalSession, isCurrent: () => boolean) => Promise<void>
+  probeSsh?: (host: string, channel: SshChannelKind) => Promise<RemoteChannelProbe>
+  resetHostSsh?: (host: string, opts?: { forcePty?: boolean }) => Promise<{ controlReset: boolean; ptyReset: boolean }>
   clipboard?: {
     start(peer: TerminalPeer, session: TerminalSession): void
     stop(peer: TerminalPeer): void

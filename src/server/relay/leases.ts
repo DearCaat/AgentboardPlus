@@ -70,7 +70,7 @@ export class TerminalLeases {
   private readonly remoteRuntime: TerminalRuntime
 
   constructor(private notify: (message: { type: 'submit'; sessionId: string } | { type: 'group-created' } | { type: 'lease-created' | 'lease-removed'; id: string } | { type: 'fatal'; error: string }) => void,
-    remoteOptions: Pick<TerminalRuntimeOptions, 'createProxy' | 'capture' | 'remoteIdleTtlMs' | 'remoteLimit'> = {},
+    remoteOptions: Pick<TerminalRuntimeOptions, 'createProxy' | 'capture' | 'remoteIdleTtlMs' | 'remoteLimit' | 'probeSsh' | 'resetHostSsh'> = {},
   ) {
     this.timer.unref?.()
     const spawn = serializedPtySpawn(new Int32Array(this.ptySpawnLock))
@@ -118,6 +118,54 @@ export class TerminalLeases {
         }
       }
       this.progress(ws)
+      return true
+    }
+    if (message.type === 'terminal-diagnostics-request') {
+      if (!isValidSessionId(message.sessionId) || !Number.isSafeInteger(message.requestId)) return true
+      const access = ws.data.access ?? administrator
+      void this.remoteRuntime.getRemoteDiagnostics(message.sessionId, {
+        probe: message.probe === true,
+        canResetHost: access.role === 'admin',
+        canSeeSession: session => canUseSession(access, session),
+      }).then(diagnostics => {
+        this.send(ws, JSON.stringify({
+          type: 'terminal-diagnostics',
+          requestId: message.requestId,
+          diagnostics,
+        }))
+      }).catch(error => {
+        logger.warn('terminal_diagnostics_failed', { sessionId: message.sessionId, error: String(error) })
+      })
+      return true
+    }
+    if (message.type === 'terminal-reconnect') {
+      if (!isValidSessionId(message.sessionId) || !Number.isSafeInteger(message.requestId)) return true
+      if (message.scope !== 'window' && message.scope !== 'host') return true
+      const access = ws.data.access ?? administrator
+      if (message.scope === 'host' && access.role !== 'admin') {
+        this.send(ws, JSON.stringify({ type: 'error', message: 'This token cannot access that action' }))
+        return true
+      }
+      const initiatorPeer = ws.data.lease?.owner === ws ? ws.data.lease.remotePeer : null
+      void this.remoteRuntime.reconnectRemote(message.sessionId, message.scope, { initiatorPeer }).then(result => {
+        this.send(ws, JSON.stringify({
+          type: 'terminal-reconnect-result',
+          requestId: message.requestId,
+          sessionId: message.sessionId,
+          scope: message.scope,
+          ...result,
+        }))
+      }).catch(error => {
+        this.send(ws, JSON.stringify({
+          type: 'terminal-reconnect-result',
+          requestId: message.requestId,
+          sessionId: message.sessionId,
+          scope: message.scope,
+          ok: false,
+          affectedSessions: 0,
+          error: error instanceof Error ? error.message : String(error),
+        }))
+      })
       return true
     }
     if (!TERMINAL_TYPES.has(message.type)) return false
