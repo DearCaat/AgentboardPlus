@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.49.3](https://github.com/gbasin/agentboard/compare/v0.49.2...v0.49.3) (2026-12-06)
+
+
+### Bug Fixes
+
+* attribute Antigravity PR creates whose command was truncated ([#648](https://github.com/gbasin/agentboard/issues/648)) ([ac42eb7](https://github.com/gbasin/agentboard/commit/ac42eb76a89412e53eaf7c7c468f347a6fcafd09))
+* attribute Antigravity PRs from gh's creation receipt ([#649](https://github.com/gbasin/agentboard/issues/649)) ([3927c83](https://github.com/gbasin/agentboard/commit/3927c8386980b65fbcd342485b6c39b2f50166fc))
+
+## [0.49.2](https://github.com/gbasin/agentboard/compare/v0.49.1...v0.49.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* detect Antigravity CLI question and approval cards as permission ([#643](https://github.com/gbasin/agentboard/issues/643)) ([1f78a3e](https://github.com/gbasin/agentboard/commit/1f78a3efbf0cedbd188323c0dbb07ee1d35eb9f8))
+* **test:** merge per-process lcov reports instead of keeping the last one ([#644](https://github.com/gbasin/agentboard/issues/644)) ([e002caf](https://github.com/gbasin/agentboard/commit/e002caf1950b18a4d323e6b7a66bf27a5833b9eb))
+* **test:** reap tmux children when tests and scripts kill a private server ([#646](https://github.com/gbasin/agentboard/issues/646)) ([975c054](https://github.com/gbasin/agentboard/commit/975c05469d666abd30764de2b1b91683420c906c))
+
+## [0.49.1](https://github.com/gbasin/agentboard/compare/v0.49.0...v0.49.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** override cross-spawn to 7.1.x for GHSA-ghv9-86vm-4v8m ([#638](https://github.com/gbasin/agentboard/issues/638)) ([c4b2638](https://github.com/gbasin/agentboard/commit/c4b2638ee61d03a6e47655c2d42e01dc7a1416ee))
+
 ## [0.49.0](https://github.com/gbasin/agentboard/compare/v0.48.3...v0.49.0) (2026-11-29)
 
 

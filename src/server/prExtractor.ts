@@ -9,6 +9,7 @@
 
 import fs from 'node:fs'
 import { backgroundCreateTask, backgroundCreateUrls } from './antigravityBackgroundPr'
+import { antigravityReceiptUrls, newReceiptState, type ReceiptState } from './ghCreateReceipt'
 import { restPrCompletionUrls } from './restPrCompletion'
 import type { SessionPullRequest } from '../shared/types'
 import { logger } from './logger'
@@ -86,6 +87,7 @@ interface ScanState {
   // Tool-call ids awaiting their result (id -> expiry in lines).
   pending: PendingCreate[]
   antigravityResultStep: number | null
+  receipts: ReceiptState
   backgroundCreates: Set<string>
   connectorPending: Map<string, number>
   // Fallback lookahead (lines) for create commands that had no ids.
@@ -116,6 +118,7 @@ function newScanState(): ScanState {
     backgroundCreates: new Set(),
     connectorPending: new Map(),
     antigravityResultStep: null,
+    receipts: newReceiptState(),
     windowRemaining: 0,
     seenUrls: new Set(),
     prs: [],
@@ -463,6 +466,27 @@ function invokesGhPrCreate(cmd: string, matcher: GhMatcher = prCreateMatcher): b
 // command-bearing calls (exec/bash/shell) can run `gh pr create` — calls
 // like edit/write whose *content* mentions the command must not count.
 // Returns null when the args carry no command field.
+// Antigravity truncates long tool-call arguments (e.g. a `--body` heredoc)
+// mid-value and appends this marker, leaving a JSON string literal without
+// its closing quote.
+const TRUNCATION_MARKER_RE = /\r?\n<truncated \d+ bytes>$/
+
+// Decodes the surviving prefix of a truncated JSON string literal. The cut
+// can land inside an escape (`\`, `\u00`), so up to 5 trailing characters
+// are dropped until the prefix parses.
+function decodeTruncatedJsonString(text: string): string | null {
+  const marker = TRUNCATION_MARKER_RE.exec(text)
+  if (!marker || text[0] !== '"') return null
+  const body = text.slice(0, marker.index)
+  for (let drop = 0; drop <= 5 && drop < body.length; drop++) {
+    try {
+      const decoded: unknown = JSON.parse(body.slice(0, body.length - drop) + '"')
+      if (typeof decoded === 'string') return decoded
+    } catch { /* cut inside an escape; drop one more character */ }
+  }
+  return null
+}
+
 function commandTextFromArgs(args: unknown): string | null {
   if (args == null) return null
   if (typeof args === 'string') {
@@ -470,7 +494,7 @@ function commandTextFromArgs(args: unknown): string | null {
       const parsed: unknown = JSON.parse(args)
       return commandTextFromArgs(parsed)
     } catch {
-      return args // raw command string
+      return decodeTruncatedJsonString(args) ?? args // raw command string
     }
   }
   // argv arrays (or the string form '["gh","pr","create"]' after the
@@ -689,7 +713,32 @@ function processAntigravityCreate(state: ScanState, line: string): void {
   } catch { /* Ignore incomplete trajectory steps. */ }
 }
 
+function isAntigravityCreateCall(call: unknown): boolean {
+  if (!call || typeof call !== 'object') return false
+  const { name, args } = call as { name?: unknown; args?: { CommandLine?: unknown } }
+  if (name !== 'run_command') return false
+  const command = commandTextFromArgs(args?.CommandLine)
+  return command !== null && invokesGhPrCreate(command)
+}
+
+// gh's creation receipt in output of this session's own create
+// (see ghCreateReceipt.ts).
+function collectAntigravityReceipt(state: ScanState, line: string): void {
+  try {
+    const step = JSON.parse(line)
+    if (!step || typeof step !== 'object') return
+    const urls = antigravityReceiptUrls(state.receipts, step, isAntigravityCreateCall, (command) => invokesGhPrCreate(command))
+    for (const url of urls) collectUrls(state, url)
+  } catch { /* Ignore incomplete trajectory steps. */ }
+}
+
 function processLine(state: ScanState, line: string): void {
+  if (
+    line.includes('"step_index"') &&
+    (line.includes('pull request for ') || line.includes('/task-') || GH_PR_CREATE_LINE_RE.test(line))
+  ) {
+    collectAntigravityReceipt(state, line)
+  }
   if (
     state.antigravityResultStep !== null ||
     (state.backgroundCreates.size > 0 && line.includes('finished with result:')) ||

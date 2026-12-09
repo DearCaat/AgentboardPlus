@@ -1,8 +1,15 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { reapPrivateTmuxServer, socketPath } from '../tests/e2e/tmuxReap'
 import { testProcessEnv } from './test-process-env'
 import { runChild } from './test-runner-child'
+import {
+  coverageEnabled,
+  coverageRoot,
+  withChildCoverageDir,
+  writeMergedLcov,
+} from './test-runner-coverage'
 import {
   type CommandResult,
   commandFailed,
@@ -28,12 +35,25 @@ function createTempLogDirs() {
 
 const results: CommandResult[] = []
 
+// Under --coverage every `bun test` child writes to its own directory under
+// <coverage-dir>/parts; the runner merges them at the end. A shared directory
+// would keep only the last child's report.
+const collectCoverage = coverageEnabled(passthroughArgs)
+const coverageDir = coverageRoot(passthroughArgs)
+const coveragePartsDir = path.join(coverageDir, 'parts')
+let coveragePartCount = 0
+
 /**
  * Runs one test child (see runChild). A failure does not stop the run: every
  * child runs, and the summary at the end names each one that failed, so a
  * failure cannot hide in the noise.
  */
 async function runCommand(label: string, cmd: string[], env: NodeJS.ProcessEnv) {
+  if (collectCoverage && cmd[0] === 'bun' && cmd[1] === 'test') {
+    const partDir = path.join(coveragePartsDir, String(coveragePartCount).padStart(3, '0'))
+    coveragePartCount += 1
+    cmd = [cmd[0], cmd[1], ...withChildCoverageDir(cmd.slice(2), partDir)]
+  }
   const result = await runChild({ label, cmd, env })
   results.push(result)
   if (commandFailed(result)) {
@@ -86,9 +106,11 @@ async function main() {
     env.FORCE_COLOR = '1'
   }
 
+  if (collectCoverage) fs.rmSync(coveragePartsDir, { recursive: true, force: true })
+
   try {
     await runCommand('node launchd/systemd tests', ['node', '--test', 'launchd/release.test.mjs', 'launchd/scripts.test.mjs', 'systemd/install.test.mjs'], env)
-    await runCommand('script tests', ['bun', 'test', './scripts/verify-platform-lock.test.ts', './scripts/test-process-env.test.ts', './scripts/test-runner-report.test.ts', './scripts/test-runner-child.test.ts', './scripts/brew-install.test.ts'], env)
+    await runCommand('script tests', ['bun', 'test', './scripts/verify-platform-lock.test.ts', './scripts/test-process-env.test.ts', './scripts/test-runner-report.test.ts', './scripts/test-runner-child.test.ts', './scripts/test-runner-coverage.test.ts', './scripts/brew-install.test.ts'], env)
 
     // Tests that either mutate globals or are sensitive to global mutations
     // must run in a separate process so they don't race with other test files.
@@ -268,17 +290,16 @@ async function main() {
       }
     }
   } finally {
-    // Close only windows on the socket created by this invocation. Never target
-    // a default server or rely on the caller's TMUX environment during cleanup.
-    const socket = path.join(socketRoot, `tmux-${os.userInfo().uid}`, 'default')
-    if (Bun.which('tmux')) {
-      const windows = Bun.spawnSync(['tmux', '-S', socket, 'list-windows', '-a', '-F', '#{window_id}'], { env, stdout: 'pipe', stderr: 'ignore' })
-      if (windows.exitCode === 0) {
-        for (const window of new Set(windows.stdout.toString().trim().split('\n').filter(Boolean))) {
-          Bun.spawnSync(['tmux', '-S', socket, 'kill-window', '-t', window], { env, stdout: 'ignore', stderr: 'ignore' })
-        }
-      }
+    // Merge even when the runner throws, so a stale lcov.info from an earlier
+    // run never sits next to this run's parts.
+    if (collectCoverage) {
+      const parts = writeMergedLcov(coverageDir, coveragePartsDir)
+      console.log(`[test-runner] merged ${parts} coverage reports into ${path.join(coverageDir, 'lcov.info')}`)
     }
+    // Stop only the server on the socket created by this invocation, by its
+    // explicit path: never a default server or the caller's TMUX environment.
+    // Reaping also kills the login shells that server would orphan.
+    reapPrivateTmuxServer(socketPath(socketRoot))
     fs.rmSync(socketRoot, { recursive: true, force: true })
     fs.rmSync(tempRoot, { recursive: true, force: true })
   }
