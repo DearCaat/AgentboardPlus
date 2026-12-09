@@ -1,0 +1,672 @@
+import { describe, expect, test } from 'bun:test'
+import type { AgentType, Session } from '../../shared/types'
+import {
+  buildRemoteResumeCommand,
+  canAutoResumeRecord,
+  extractTmuxServerPid,
+  HostRecoveryTracker,
+  MAX_AUTO_RESUME_ATTEMPTS,
+  parkDisplacedRetainedId,
+  parseRetainedRemoteRecords,
+  reconcileRetainedRecords,
+  retainedKey,
+  tmuxWindowNumericOrder,
+  toRetainedView,
+  type RetainedRemoteRecord,
+} from '../workspaceRemoteRetention'
+
+const FALLBACK_SHELL = 'exec "${SHELL:-/bin/sh}" -l'
+const BASE_TMUX = 'agentboard'
+
+function templateFor(agentType: AgentType): string {
+  switch (agentType) {
+    case 'claude':
+    case 'claude-rp':
+      return 'claude --resume {sessionId}'
+    case 'codex':
+      return 'codex resume {sessionId}'
+    case 'pi':
+      return 'pi --session {logFilePath}'
+    case 'omp':
+      return 'omp --resume {logFilePath}'
+    case 'antigravity':
+      return 'agy --conversation {sessionId}'
+    case 'gemini':
+      return 'cpa-gemini --resume {sessionId}'
+    case 'devin':
+      return 'devin --resume {sessionId}'
+    case 'grok':
+      return 'grok --resume {sessionId}'
+  }
+}
+
+function makeRemoteSession(overrides: Partial<Session> = {}): Session {
+  return {
+    id: 'remote:remote-host:work:@1',
+    name: 'work',
+    tmuxWindow: 'work:@1',
+    projectPath: '/srv/project',
+    status: 'waiting',
+    lastActivity: '2026-01-01T00:00:00.000Z',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    source: 'external',
+    host: 'remote-host',
+    remote: true,
+    agentType: 'claude',
+    agentSessionId: '11111111-1111-1111-1111-111111111111',
+    command: 'claude --dangerously-skip-permissions',
+    remoteTmuxIdentity: '$0:1001:1700000000',
+    ...overrides,
+  }
+}
+
+function makeRetainedRecord(overrides: Partial<RetainedRemoteRecord> = {}): RetainedRemoteRecord {
+  return {
+    sessionId: 'remote:remote-host:work:@1',
+    workspaceId: 'ws-1',
+    host: 'remote-host',
+    tmuxName: 'work',
+    windowName: 'work',
+    tmuxWindow: 'work:@1',
+    projectPath: '/srv/project',
+    agentType: 'claude',
+    agentSessionId: '11111111-1111-1111-1111-111111111111',
+    command: 'claude --dangerously-skip-permissions',
+    remoteTmuxIdentity: '$0:1001:1700000000',
+    lastSeenAt: '2026-01-01T00:00:00.000Z',
+    status: 'live',
+    autoResumeAttempts: 0,
+    ...overrides,
+  }
+}
+
+describe('extractTmuxServerPid', () => {
+  test('extracts numeric server PID from valid remoteTmuxIdentity', () => {
+    expect(extractTmuxServerPid('$0:42319:1700000000')).toBe('42319')
+    expect(extractTmuxServerPid('$12: 987 :1700000000')).toBe('987')
+  })
+
+  test('returns null for missing or malformed identities', () => {
+    expect(extractTmuxServerPid(undefined)).toBeNull()
+    expect(extractTmuxServerPid('')).toBeNull()
+    expect(extractTmuxServerPid('$0')).toBeNull()
+    expect(extractTmuxServerPid('$0::1700000000')).toBeNull()
+    expect(extractTmuxServerPid('$0:not-a-pid:1700000000')).toBeNull()
+  })
+})
+
+describe('HostRecoveryTracker', () => {
+  test('triggers recovery when host transitions from ok=false to ok=true', () => {
+    const tracker = new HostRecoveryTracker(60_000)
+    expect(tracker.observe('host-a', false, [], 1000)).toEqual({ recovered: false })
+    expect(tracker.observe('host-a', true, [], 2000)).toEqual({ recovered: true })
+    expect(tracker.isInRecoveryWindow('host-a', 62_000)).toBe(true)
+    expect(tracker.isInRecoveryWindow('host-a', 62_001)).toBe(false)
+  })
+
+  test('triggers recovery when tmux serverPid changes while host remains ok=true', () => {
+    const tracker = new HostRecoveryTracker(60_000)
+    const oldSession = makeRemoteSession({ host: 'host-a', remoteTmuxIdentity: '$0:100:1700000000' })
+    const newSession = makeRemoteSession({ host: 'host-a', remoteTmuxIdentity: '$0:200:1700000500' })
+
+    expect(tracker.observe('host-a', true, [oldSession], 1000)).toEqual({ recovered: false })
+    expect(tracker.observe('host-a', true, [newSession], 2000)).toEqual({ recovered: true })
+  })
+
+  test('triggers recovery when >= 2 live sessions drop to 0', () => {
+    const tracker = new HostRecoveryTracker(60_000)
+    const s1 = makeRemoteSession({ id: 'remote:host-a:w:@1', host: 'host-a', remoteTmuxIdentity: '$0:100:1700000000' })
+    const s2 = makeRemoteSession({ id: 'remote:host-a:w:@2', host: 'host-a', remoteTmuxIdentity: '$1:100:1700000000' })
+
+    expect(tracker.observe('host-a', true, [s1, s2], 1000)).toEqual({ recovered: false })
+    expect(tracker.observe('host-a', true, [], 2000)).toEqual({ recovered: true })
+  })
+
+  test('does not trigger recovery for 1 -> 0 drop when host stays ok and serverPid is unchanged', () => {
+    const tracker = new HostRecoveryTracker(60_000)
+    const single = makeRemoteSession({ host: 'host-a', remoteTmuxIdentity: '$0:100:1700000000' })
+
+    expect(tracker.observe('host-a', true, [single], 1000)).toEqual({ recovered: false })
+    expect(tracker.observe('host-a', true, [], 2000)).toEqual({ recovered: false })
+  })
+})
+
+describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
+  test('preserves matching harness flags and strips previous resume arguments', () => {
+    const claudeBuilt = buildRemoteResumeCommand(
+      {
+        agentType: 'claude',
+        agentSessionId: '11111111-1111-1111-1111-111111111111',
+        command: 'claude --dangerously-skip-permissions --resume 00000000-0000-0000-0000-000000000000 --model sonnet',
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(claudeBuilt).toEqual({
+      command: "claude --dangerously-skip-permissions --model sonnet --resume 11111111-1111-1111-1111-111111111111",
+      isResume: true,
+    })
+
+    const codexBuilt = buildRemoteResumeCommand(
+      {
+        agentType: 'codex',
+        agentSessionId: '22222222-2222-2222-2222-222222222222',
+        command: 'codex --yolo resume 00000000-0000-0000-0000-000000000000',
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(codexBuilt).toEqual({
+      command: "codex --yolo resume 22222222-2222-2222-2222-222222222222",
+      isResume: true,
+    })
+
+    const agyBuilt = buildRemoteResumeCommand(
+      {
+        agentType: 'antigravity',
+        agentSessionId: '33333333-3333-3333-3333-333333333333',
+        command: 'agy -c --sandbox --conversation 00000000-0000-0000-0000-000000000000',
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(agyBuilt).toEqual({
+      command: "agy --sandbox --conversation 33333333-3333-3333-3333-333333333333",
+      isResume: true,
+    })
+  })
+
+  test('never appends shell flags to harness command when original pane command is a shell', () => {
+    for (const shellCmd of ['bash -l', 'exec "${SHELL:-/bin/sh}" -l', '/bin/zsh -i']) {
+      const built = buildRemoteResumeCommand(
+        {
+          agentType: 'claude',
+          agentSessionId: '11111111-1111-1111-1111-111111111111',
+          command: shellCmd,
+          tmuxName: 'work',
+        },
+        templateFor,
+        FALLBACK_SHELL,
+        BASE_TMUX,
+      )
+      expect(built).toEqual({
+        command: "claude --resume 11111111-1111-1111-1111-111111111111",
+        isResume: true,
+      })
+    }
+  })
+
+  test('excludes logFilePath templates (pi/omp), missing agentSessionId, and reserved tmux names', () => {
+    expect(canAutoResumeRecord({
+      agentType: 'pi',
+      agentSessionId: '11111111-1111-1111-1111-111111111111',
+      tmuxName: 'work',
+    }, templateFor, BASE_TMUX)).toBe(false)
+
+    expect(canAutoResumeRecord({
+      agentType: 'omp',
+      agentSessionId: '11111111-1111-1111-1111-111111111111',
+      tmuxName: 'work',
+    }, templateFor, BASE_TMUX)).toBe(false)
+
+    expect(canAutoResumeRecord({
+      agentType: 'claude',
+      agentSessionId: undefined,
+      tmuxName: 'work',
+    }, templateFor, BASE_TMUX)).toBe(false)
+
+    expect(canAutoResumeRecord({
+      agentType: 'claude',
+      agentSessionId: '11111111-1111-1111-1111-111111111111',
+      tmuxName: BASE_TMUX,
+    }, templateFor, BASE_TMUX)).toBe(false)
+
+    const fallback = buildRemoteResumeCommand(
+      {
+        agentType: 'pi',
+        agentSessionId: '11111111-1111-1111-1111-111111111111',
+        command: 'pi --fast',
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(fallback).toEqual({ command: FALLBACK_SHELL, isResume: false })
+
+    const noId = buildRemoteResumeCommand(
+      {
+        agentType: 'codex',
+        agentSessionId: undefined,
+        command: 'codex --yolo',
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(noId).toEqual({ command: FALLBACK_SHELL, isResume: false })
+  })
+})
+
+describe('reconcileRetainedRecords', () => {
+  test('tracks only remote sessions inside workspaceMembership and ignores non-workspace or local sessions', () => {
+    const wsRemote = makeRemoteSession({ id: 'remote:host-a:work:@1', host: 'host-a' })
+    const nonWsRemote = makeRemoteSession({ id: 'remote:host-a:other:@2', host: 'host-a' })
+    const localSession = makeRemoteSession({ id: 'agentboard:1', remote: false, host: 'local' })
+
+    const result = reconcileRetainedRecords({
+      existing: [],
+      workspaceMembership: new Map([['ws-1', new Set([wsRemote.id, localSession.id])]]),
+      liveSessions: [wsRemote, nonWsRemote, localSession],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 10_000,
+    })
+
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]?.sessionId).toBe(wsRemote.id)
+    expect(result.records[0]?.status).toBe('live')
+    expect(result.changed).toBe(true)
+  })
+
+  test('marks missing workspace remote sessions offline when host is down (ok=false)', () => {
+    const prev = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@1',
+      host: 'host-a',
+      status: 'live',
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [prev],
+      workspaceMembership: new Map([['ws-1', new Set([prev.sessionId])]]),
+      liveSessions: [],
+      hostOk: new Map([['host-a', false]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 20_000,
+    })
+
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]?.status).toBe('offline')
+    expect(result.toAutoResume).toEqual([])
+    const view = toRetainedView(result.records[0]!, templateFor, BASE_TMUX)
+    expect(view?.status).toBe('offline')
+    expect(view?.canAutoResume).toBe(true)
+  })
+
+  test('queues resumable records to toAutoResume on host recovery and marks non-resumable ones needs-manual', () => {
+    const resumable = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@1',
+      host: 'host-a',
+      status: 'offline',
+      agentType: 'claude',
+      agentSessionId: '11111111-1111-1111-1111-111111111111',
+    })
+    const manual = makeRetainedRecord({
+      sessionId: 'remote:host-a:shell:@2',
+      host: 'host-a',
+      tmuxName: 'shell',
+      tmuxWindow: 'shell:@2',
+      status: 'offline',
+      agentType: undefined,
+      agentSessionId: undefined,
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [resumable, manual],
+      workspaceMembership: new Map([['ws-1', new Set([resumable.sessionId, manual.sessionId])]]),
+      liveSessions: [],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 30_000,
+    })
+
+    expect(result.toAutoResume.map((r) => r.sessionId)).toEqual([resumable.sessionId])
+    const byId = new Map(result.records.map((r) => [r.sessionId, r]))
+    expect(byId.get(resumable.sessionId)?.status).toBe('resuming')
+    expect(byId.get(manual.sessionId)?.status).toBe('needs-manual')
+  })
+
+  test('deduplicates and emits remap when a live session on same host already owns (agentType, agentSessionId)', () => {
+    const oldRec = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@1',
+      host: 'host-a',
+      status: 'offline',
+      agentType: 'codex',
+      agentSessionId: '22222222-2222-2222-2222-222222222222',
+    })
+    const newLive = makeRemoteSession({
+      id: 'remote:host-a:work:@9',
+      tmuxWindow: 'work:@9',
+      host: 'host-a',
+      agentType: 'codex',
+      agentSessionId: '22222222-2222-2222-2222-222222222222',
+      remoteTmuxIdentity: '$0:999:1700000999',
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [oldRec],
+      workspaceMembership: new Map([['ws-1', new Set([oldRec.sessionId])]]),
+      liveSessions: [newLive],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 40_000,
+    })
+
+    expect(result.toAutoResume).toEqual([])
+    expect(result.remaps).toEqual([
+      { workspaceId: 'ws-1', oldSessionId: oldRec.sessionId, newSession: newLive },
+    ])
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]?.sessionId).toBe(newLive.id)
+    expect(result.records[0]?.status).toBe('live')
+  })
+
+  test('does not auto-resume when host stays continuously online and marks needs-manual', () => {
+    const prev = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@1',
+      host: 'host-a',
+      status: 'live',
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [prev],
+      workspaceMembership: new Map([['ws-1', new Set([prev.sessionId])]]),
+      liveSessions: [],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 50_000,
+    })
+
+    expect(result.toAutoResume).toEqual([])
+    expect(result.records[0]?.status).toBe('needs-manual')
+    expect(result.records[0]?.statusMessage).toBe('Session exited')
+  })
+
+  test('immediately purges records whose IDs are in explicitlyRemovedIds', () => {
+    const prev = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@1',
+      host: 'host-a',
+      status: 'offline',
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [prev],
+      workspaceMembership: new Map([['ws-1', new Set([prev.sessionId])]]),
+      liveSessions: [],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set([prev.sessionId]),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 60_000,
+    })
+
+    expect(result.records).toEqual([])
+    expect(result.toAutoResume).toEqual([])
+    expect(result.changed).toBe(true)
+  })
+
+  test('respects retry backoff window and caps auto-resume at 3 attempts', () => {
+    const waitingBackoff = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@1',
+      host: 'host-a',
+      status: 'offline',
+      autoResumeAttempts: 1,
+      nextRetryAt: 100_000,
+    })
+
+    const beforeBackoff = reconcileRetainedRecords({
+      existing: [waitingBackoff],
+      workspaceMembership: new Map([['ws-1', new Set([waitingBackoff.sessionId])]]),
+      liveSessions: [],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 99_999,
+    })
+    expect(beforeBackoff.toAutoResume).toEqual([])
+    expect(beforeBackoff.records[0]?.status).toBe('offline')
+
+    const atBackoff = reconcileRetainedRecords({
+      existing: [waitingBackoff],
+      workspaceMembership: new Map([['ws-1', new Set([waitingBackoff.sessionId])]]),
+      liveSessions: [],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 100_000,
+    })
+    expect(atBackoff.toAutoResume.map((r) => r.sessionId)).toEqual([waitingBackoff.sessionId])
+    expect(atBackoff.records[0]?.status).toBe('resuming')
+
+    const exhausted = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@1',
+      host: 'host-a',
+      status: 'offline',
+      autoResumeAttempts: MAX_AUTO_RESUME_ATTEMPTS,
+    })
+    const capped = reconcileRetainedRecords({
+      existing: [exhausted],
+      workspaceMembership: new Map([['ws-1', new Set([exhausted.sessionId])]]),
+      liveSessions: [],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 200_000,
+    })
+    expect(capped.toAutoResume).toEqual([])
+    expect(capped.records[0]?.status).toBe('failed')
+  })
+
+  test('orders same-session windows numerically (@0 < @1 < @10) and serializes per (host, tmuxName)', () => {
+    expect(tmuxWindowNumericOrder('work:@0')).toBe(0)
+    expect(tmuxWindowNumericOrder('work:@1')).toBe(1)
+    expect(tmuxWindowNumericOrder('work:@10')).toBe(10)
+
+    const w10 = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@10',
+      host: 'host-a',
+      tmuxName: 'work',
+      tmuxWindow: 'work:@10',
+      status: 'offline',
+      agentSessionId: '10101010-1010-1010-1010-101010101010',
+    })
+    const w1 = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@1',
+      host: 'host-a',
+      tmuxName: 'work',
+      tmuxWindow: 'work:@1',
+      status: 'offline',
+      agentSessionId: '11111111-1111-1111-1111-111111111111',
+    })
+    const w0 = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@0',
+      host: 'host-a',
+      tmuxName: 'work',
+      tmuxWindow: 'work:@0',
+      status: 'offline',
+      agentSessionId: '00000000-0000-0000-0000-000000000000',
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [w10, w1, w0],
+      workspaceMembership: new Map([['ws-1', new Set([w10.sessionId, w1.sessionId, w0.sessionId])]]),
+      liveSessions: [],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 210_000,
+    })
+
+    expect(result.toAutoResume.map((r) => r.sessionId)).toEqual([w0.sessionId])
+    const byId = new Map(result.records.map((r) => [r.sessionId, r]))
+    expect(byId.get(w0.sessionId)?.status).toBe('resuming')
+    expect(byId.get(w1.sessionId)?.status).toBe('offline')
+    expect(byId.get(w10.sessionId)?.status).toBe('offline')
+  })
+
+  test('throttles across different tmuxNames via maxConcurrentPerHost while keeping throttled records offline', () => {
+    const a = makeRetainedRecord({
+      sessionId: 'remote:host-a:alpha:@0',
+      host: 'host-a',
+      tmuxName: 'alpha',
+      tmuxWindow: 'alpha:@0',
+      status: 'offline',
+      agentSessionId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    })
+    const b = makeRetainedRecord({
+      sessionId: 'remote:host-a:beta:@0',
+      host: 'host-a',
+      tmuxName: 'beta',
+      tmuxWindow: 'beta:@0',
+      status: 'offline',
+      agentSessionId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+    })
+    const c = makeRetainedRecord({
+      sessionId: 'remote:host-a:gamma:@0',
+      host: 'host-a',
+      tmuxName: 'gamma',
+      tmuxWindow: 'gamma:@0',
+      status: 'offline',
+      agentSessionId: 'cccccccc-cccc-cccc-cccc-cccccccccccc',
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [a, b, c],
+      workspaceMembership: new Map([['ws-1', new Set([a.sessionId, b.sessionId, c.sessionId])]]),
+      liveSessions: [],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      maxConcurrentPerHost: 2,
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 220_000,
+    })
+
+    expect(result.toAutoResume.map((r) => r.sessionId)).toEqual([a.sessionId, b.sessionId])
+    const byId = new Map(result.records.map((r) => [r.sessionId, r]))
+    expect(byId.get(a.sessionId)?.status).toBe('resuming')
+    expect(byId.get(b.sessionId)?.status).toBe('resuming')
+    expect(byId.get(c.sessionId)?.status).toBe('offline')
+  })
+
+  test('protects non-live retained record from being overwritten by a recycled window ID with a different agentSessionId', () => {
+    const convA = '11111111-1111-1111-1111-111111111111'
+    const convB = '22222222-2222-2222-2222-222222222222'
+    const retainedA = makeRetainedRecord({
+      sessionId: 'remote:host-a:work:@0',
+      host: 'host-a',
+      tmuxName: 'work',
+      tmuxWindow: 'work:@0',
+      status: 'offline',
+      agentType: 'claude',
+      agentSessionId: convA,
+    })
+    const liveB = makeRemoteSession({
+      id: 'remote:host-a:work:@0',
+      host: 'host-a',
+      tmuxWindow: 'work:@0',
+      agentType: 'claude',
+      agentSessionId: convB,
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [retainedA],
+      workspaceMembership: new Map([['ws-1', new Set([retainedA.sessionId])]]),
+      liveSessions: [liveB],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 230_000,
+    })
+
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]?.agentSessionId).toBe(convA)
+    expect(result.records[0]?.status).toBe('resuming')
+    expect(result.toAutoResume.map((r) => r.agentSessionId)).toEqual([convA])
+  })
+})
+
+describe('parkDisplacedRetainedId', () => {
+  test('generates collision-free parked IDs and increments past existing suffixes', () => {
+    const baseId = 'remote:host-a:work:@0'
+    const first = parkDisplacedRetainedId(baseId, new Set())
+    expect(first).toBe('retained:remote:host-a:work:@0#1')
+
+    const second = parkDisplacedRetainedId(baseId, new Set([first]))
+    expect(second).toBe('retained:remote:host-a:work:@0#2')
+
+    const alreadyPrefixed = parkDisplacedRetainedId('retained:remote:host-a:work:@0', new Set([first]))
+    expect(alreadyPrefixed).toBe('retained:remote:host-a:work:@0#2')
+  })
+})
+
+
+describe('parseRetainedRemoteRecords & retainedKey', () => {
+  test('resets stale resuming status to offline on server restart and filters invalid rows', () => {
+    expect(retainedKey('ws-1', 's1')).toBe('ws-1\0s1')
+    const raw = JSON.stringify([
+      {
+        sessionId: 'remote:host-a:work:@1',
+        workspaceId: 'ws-1',
+        host: 'host-a',
+        tmuxName: 'work',
+        windowName: 'work',
+        tmuxWindow: 'work:@1',
+        projectPath: '/srv/project',
+        status: 'resuming',
+        autoResumeAttempts: 2,
+      },
+      { sessionId: '' },
+    ])
+    const parsed = parseRetainedRemoteRecords(raw)
+    expect(parsed).toHaveLength(1)
+    expect(parsed[0]?.status).toBe('offline')
+    expect(parsed[0]?.autoResumeAttempts).toBe(2)
+  })
+})

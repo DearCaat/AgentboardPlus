@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { Session } from '@shared/types'
+import type { RetainedRemoteSessionView, Session } from '@shared/types'
 import { translate, useLocale } from '../locale'
 
 export const SESSION_GROUP_COLORS = [
@@ -38,11 +38,13 @@ export interface WorkspaceView {
   organization: unknown
   workspace: { id: string; sessionIds: string[] | null }
   workspaces: Array<{ id: string; name: string }>
+  retainedSessions?: RetainedRemoteSessionView[]
 }
 
 interface SessionOrganizationState {
   workspace: WorkspaceView['workspace']
   workspaces: WorkspaceView['workspaces']
+  retainedSessions: RetainedRemoteSessionView[]
   applyWorkspace: (view: WorkspaceView) => void
   switchWorkspace: (id: string) => Promise<void>
   addWorkspaceSession: (id: string) => void
@@ -53,6 +55,9 @@ interface SessionOrganizationState {
   error: string | null
   organization: SessionOrganization
   load: (profileId: string | null) => Promise<void>
+  refresh: () => Promise<void>
+  resumeRetainedSession: (sessionId: string) => Promise<Session | null>
+  dismissRetainedSession: (sessionId: string) => Promise<void>
   finishSaving: () => Promise<void>
   createGroup: () => string | null
   renameGroup: (groupId: string, name: string) => void
@@ -179,8 +184,15 @@ export const useSessionOrganizationStore = create<SessionOrganizationState>((set
   return {
     workspace: defaultWorkspace,
     workspaces: defaultWorkspaces,
-    applyWorkspace: ({ organization, workspace, workspaces }) => {
-      set({ organization: normalizeSessionOrganization(organization), workspace, workspaces, error: null })
+    retainedSessions: [],
+    applyWorkspace: ({ organization, workspace, workspaces, retainedSessions }) => {
+      set({
+        organization: normalizeSessionOrganization(organization),
+        workspace,
+        workspaces,
+        retainedSessions: Array.isArray(retainedSessions) ? retainedSessions : [],
+        error: null,
+      })
     },
     switchWorkspace: async (id) => {
       const { profileId } = get()
@@ -222,6 +234,7 @@ export const useSessionOrganizationStore = create<SessionOrganizationState>((set
         organization: emptyOrganization(),
         workspace: defaultWorkspace,
         workspaces: defaultWorkspaces,
+        retainedSessions: [],
       })
       if (!profileId) return
 
@@ -236,6 +249,7 @@ export const useSessionOrganizationStore = create<SessionOrganizationState>((set
         set({
           organization: normalizeSessionOrganization(data), ready: true, available: true, error: null,
           workspace: data.workspace ?? defaultWorkspace, workspaces: data.workspaces ?? defaultWorkspaces,
+          retainedSessions: Array.isArray(data.retainedSessions) ? data.retainedSessions : [],
         })
       } catch (error) {
         if (generation !== loadGeneration || get().profileId !== profileId) return
@@ -244,6 +258,93 @@ export const useSessionOrganizationStore = create<SessionOrganizationState>((set
           available: false,
           error: error instanceof Error ? error.message : 'Could not load session organization',
         })
+      }
+    },
+    refresh: async () => {
+      const { profileId, available } = get()
+      if (!profileId || !available) return
+      const generation = loadGeneration
+      try {
+        const response = await fetch('/api/workspace/organization', {
+          cache: 'no-store',
+          headers: { 'X-AgentBoard-Profile': profileId },
+        })
+        if (!response.ok) return
+        const data = await response.json()
+        if (generation !== loadGeneration || get().profileId !== profileId) return
+        set({
+          organization: normalizeSessionOrganization(data),
+          workspace: data.workspace ?? defaultWorkspace,
+          workspaces: data.workspaces ?? defaultWorkspaces,
+          retainedSessions: Array.isArray(data.retainedSessions) ? data.retainedSessions : [],
+          error: null,
+        })
+      } catch {
+        // Keep last known organization on transient refresh errors
+      }
+    },
+    resumeRetainedSession: async (sessionId) => {
+      const { profileId, workspace } = get()
+      if (!profileId) return null
+      set((state) => ({
+        retainedSessions: state.retainedSessions.map((entry) =>
+          entry.sessionId === sessionId ? { ...entry, status: 'resuming' as const, statusMessage: undefined } : entry
+        ),
+      }))
+      try {
+        const response = await fetch('/api/workspace/retained/' + encodeURIComponent(sessionId) + '/resume', {
+          method: 'POST',
+          headers: {
+            'X-AgentBoard-Profile': profileId,
+            'X-AgentBoard-Workspace': workspace.id,
+          },
+        })
+        const data = await response.json().catch(() => null) as (WorkspaceView & { session?: Session; error?: string }) | null
+        if (!response.ok || !data) {
+          const message = data?.error ?? 'Could not resume remote session'
+          set((state) => ({
+            retainedSessions: state.retainedSessions.map((entry) =>
+              entry.sessionId === sessionId ? { ...entry, status: 'failed' as const, statusMessage: message } : entry
+            ),
+          }))
+          return null
+        }
+        if (get().profileId === profileId && data.workspace) {
+          get().applyWorkspace(data)
+        }
+        return data.session ?? null
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Could not resume remote session'
+        set((state) => ({
+          retainedSessions: state.retainedSessions.map((entry) =>
+            entry.sessionId === sessionId ? { ...entry, status: 'failed' as const, statusMessage: message } : entry
+          ),
+        }))
+        return null
+      }
+    },
+    dismissRetainedSession: async (sessionId) => {
+      const { profileId, workspace } = get()
+      if (!profileId) return
+      try {
+        const response = await fetch('/api/workspace/retained/' + encodeURIComponent(sessionId), {
+          method: 'DELETE',
+          headers: {
+            'X-AgentBoard-Profile': profileId,
+            'X-AgentBoard-Workspace': workspace.id,
+          },
+        })
+        if (!response.ok) return
+        const data = await response.json().catch(() => null) as WorkspaceView | null
+        if (get().profileId === profileId && data?.workspace) {
+          get().applyWorkspace(data)
+        } else {
+          set((state) => ({
+            retainedSessions: state.retainedSessions.filter((entry) => entry.sessionId !== sessionId),
+          }))
+        }
+      } catch {
+        // Ignore transient network errors
       }
     },
     finishSaving: () => saveQueue,

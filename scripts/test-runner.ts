@@ -213,6 +213,7 @@ async function main() {
       'sessionDrawer.test.tsx',
       'sessionListFilters.test.tsx',
       'sessionListBottomAnchor.test.tsx',
+      'retainedRemoteSessions.test.tsx',
     ])
 
     const serverTests: string[] = []

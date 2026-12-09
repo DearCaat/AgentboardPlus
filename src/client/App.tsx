@@ -323,6 +323,9 @@ export default function App() {
       if (message.type === 'host-status') {
         setHostStatuses(message.hosts)
       }
+      if (message.type === 'workspace-changed') {
+        void useSessionOrganizationStore.getState().refresh()
+      }
       if (message.type === 'server-config') {
         setRemoteAllowControl(message.remoteAllowControl)
         setRemoteAllowAttach(message.remoteAllowAttach)

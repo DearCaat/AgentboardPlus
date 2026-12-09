@@ -172,10 +172,29 @@ export interface TerminalDiagnostics {
 
 export type TerminalReconnectScope = 'window' | 'host'
 
+export type RetainedRemoteStatus = 'offline' | 'resuming' | 'needs-manual' | 'failed'
+
+export interface RetainedRemoteSessionView {
+  sessionId: string
+  workspaceId: string
+  host: string
+  tmuxName: string
+  windowName: string
+  tmuxWindow: string
+  projectPath: string
+  agentType?: AgentType
+  agentSessionId?: string
+  canAutoResume: boolean
+  status: RetainedRemoteStatus
+  statusMessage?: string
+  lastSeenAt: string
+}
+
 export type ServerMessage = (
   | { type: 'terminal-lease'; token: string }
   | { type: 'terminal-overload' }
   | { type: 'library-changed' }
+  | { type: 'workspace-changed' }
   | { type: 'pr-status'; infos: PrInfo[] }
   | { type: 'sessions'; sessions: Session[] }
   | { type: 'session-update'; session: Session }

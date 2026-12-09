@@ -845,4 +845,13 @@ export const zhCN: Readonly<Record<string, string>> = {
   "All windows on host": "影响该主机所有窗口",
   "Resetting SSH on {host} will reconnect {count} active window(s). Running tmux processes are not killed.": "重置 {host} 的 SSH 主连接将断开并重连该主机上 {count} 个活跃窗口（不会杀掉远端 tmux 进程）。",
   "Confirm reset": "确认重置",
+  "Resume": "恢复",
+  "Resuming…": "恢复中…",
+  "Waiting for host": "等待主机恢复",
+  "Host offline": "主机离线",
+  "Resume failed": "恢复失败",
+  "Needs reopen": "需手动重开",
+  "Resume remote session": "恢复远端会话",
+  "Reopen remote shell": "重开远端终端",
+  "Remove from workspace": "从工作区移除",
 }

@@ -125,16 +125,20 @@ export function visibleBoardMessage(access: BoardAccess, message: ServerMessage,
       return session && canUseSession(access, session) ? message : undefined
     }
     case 'pong':
+    case 'workspace-changed':
     case 'error': return message
   }
 }
 
 export function sharedHttpAllowed(method: string, path: string) {
   const isPreset = /^\/api\/workspace\/presets\/[0-9a-f-]+$/.test(path)
+  const isRetained = /^\/api\/workspace\/retained\/[^/]+$/.test(path)
+  const isRetainedResume = /^\/api\/workspace\/retained\/[^/]+\/resume$/.test(path)
   if (method === 'PUT') return path === '/api/workspace/organization' || path === '/api/workspace/session-conversation' || isPreset
-  if (method === 'DELETE') return isPreset
+  if (method === 'DELETE') return isPreset || isRetained
   if (method === 'POST') return path === '/api/workspace/terminals' || path === '/api/workspace/close-tmux' ||
-    path === '/api/workspace/presets' || /^\/api\/workspace\/presets\/(?:[0-9a-f-]+|default)\/(?:load|restore|switch)$/.test(path)
+    path === '/api/workspace/presets' || isRetainedResume ||
+    /^\/api\/workspace\/presets\/(?:[0-9a-f-]+|default)\/(?:load|restore|switch)$/.test(path)
   if (method !== 'GET' && method !== 'HEAD') return false
   return ['/','/index.html','/manifest.webmanifest','/sw.js','/api/health','/api/access',
     '/api/sessions','/api/workspace','/api/workspace/organization','/api/workspace/presets','/api/workspace/tmux-session','/api/server-info','/ws'].includes(path) ||

@@ -19,7 +19,7 @@ import {
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import type { AgentSession, Session, SessionKillSource } from '@shared/types'
+import type { AgentSession, RetainedRemoteSessionView, Session, SessionKillSource } from '@shared/types'
 import { freezeListOrderDuringDrag, getSessionOrderKey, getUniqueHosts, getUniqueProjects, sortSessions } from '../utils/sessions'
 import { formatRelativeTime } from '../utils/time'
 import { getPathLeaf } from '../utils/sessionLabel'
@@ -38,7 +38,7 @@ import { useBottomPinnedScroll } from '../hooks/useBottomPinnedScroll'
 import { useMenuViewportFit } from '../hooks/useMenuViewportFit'
 import AgentIcon from './AgentIcon'
 import SessionActivity from './SessionActivity'
-import { ChevronDownIcon, ChevronRightIcon, Copy01Icon, DotsHorizontalIcon, Edit05Icon, File06Icon, HandIcon, Hash01Icon, Moon01Icon, PlusIcon, XCloseIcon } from './icons'
+import { ChevronDownIcon, ChevronRightIcon, Copy01Icon, DotsHorizontalIcon, Edit05Icon, File06Icon, HandIcon, Hash01Icon, Moon01Icon, PlusIcon, RefreshCcw01Icon, SpinnerIcon, XCloseIcon } from './icons'
 import { ICON_SIZE, MOBILE_ROW_TARGET_CLASS } from './controlStyles'
 import {
   getSessionDisplayName,
@@ -279,6 +279,9 @@ export default function SessionList({
   const setGroupSessionOrder = useSessionOrganizationStore((state) => state.setGroupSessionOrder)
   const moveOrganizationGroup = useSessionOrganizationStore((state) => state.moveGroup)
   const moveOrganizationSession = useSessionOrganizationStore((state) => state.moveSession)
+  const retainedSessions = useSessionOrganizationStore((state) => state.retainedSessions)
+  const resumeRetainedSession = useSessionOrganizationStore((state) => state.resumeRetainedSession)
+  const dismissRetainedSession = useSessionOrganizationStore((state) => state.dismissRetainedSession)
 
   // Clean up exiting session state after animations
   useExitCleanup(sessions, exitingSessions, clearExitingSession, EXIT_DURATION)
@@ -520,6 +523,16 @@ export default function SessionList({
     () => new Set(organizationGroups.map((group) => group.id)),
     [organizationGroups]
   )
+  const liveSessionIds = useMemo(() => new Set(sessions.map((s) => s.id)), [sessions])
+  const visibleRetainedSessions = useMemo(() => {
+    if (!organizationAvailable || retainedSessions.length === 0) return []
+    return retainedSessions.filter((item) => {
+      if (liveSessionIds.has(item.sessionId)) return false
+      if (hostFilters.length > 0 && !hostFilters.includes(item.host)) return false
+      if (projectFilters.length > 0 && item.projectPath && !projectFilters.includes(item.projectPath)) return false
+      return true
+    })
+  }, [organizationAvailable, retainedSessions, liveSessionIds, hostFilters, projectFilters])
   const groupSections = useMemo(() => {
     const orderedGroups = isBottom ? [...organizationGroups].reverse() : organizationGroups
     return orderedGroups.map((group) => {
@@ -527,9 +540,10 @@ export default function SessionList({
       const order = group.id === dragGroupId ? dragOrderSnapshot ?? group.sessionOrder : group.sessionOrder
       const ordered = freezeListOrderDuringDrag(members, order ?? null)
       const sessions = isBottom ? [...ordered].reverse() : ordered
-      return { group, sessions, items: sessions.map(session => session.id) }
+      const retained = visibleRetainedSessions.filter(item => organization.sessions[item.sessionId]?.groupId === group.id)
+      return { group, sessions, items: sessions.map(session => session.id), retained }
     })
-  }, [organizationGroups, isBottom, filteredSessions, organization.sessions, dragGroupId, dragOrderSnapshot])
+  }, [organizationGroups, isBottom, filteredSessions, organization.sessions, dragGroupId, dragOrderSnapshot, visibleRetainedSessions])
   const hasOrganizationGroups = organizationGroups.length > 0
   const ungroupedSessions = useMemo(
     () => visualSessions.filter((session) => {
@@ -537,6 +551,13 @@ export default function SessionList({
       return !groupId || !groupIds.has(groupId)
     }),
     [visualSessions, organization.sessions, groupIds]
+  )
+  const ungroupedRetainedSessions = useMemo(
+    () => visibleRetainedSessions.filter((item) => {
+      const groupId = organization.sessions[item.sessionId]?.groupId
+      return !groupId || !groupIds.has(groupId)
+    }),
+    [visibleRetainedSessions, organization.sessions, groupIds]
   )
 
   const groupItems = useMemo(() => groupSections.map(({ group }) => groupDragId(group.id)), [groupSections])
@@ -962,7 +983,7 @@ export default function SessionList({
           </motion.span>
         </div>
       </div>
-      {(filteredSessions.length > 0 || hasOrganizationGroups) && (
+      {(filteredSessions.length > 0 || hasOrganizationGroups || visibleRetainedSessions.length > 0) && (
         <DndContext
           sensors={sensors}
           collisionDetection={sessionListCollision}
@@ -975,11 +996,11 @@ export default function SessionList({
             {hasOrganizationGroups ? (
               <>
                 <SortableContext items={groupItems} strategy={verticalListSortingStrategy}>
-                  {groupSections.map(({ group, sessions: groupSessions, items }) => (
+                  {groupSections.map(({ group, sessions: groupSessions, items, retained: groupRetained }) => (
                     <section key={group.id} data-testid="session-group">
                       <SessionGroupHeader
                         group={group}
-                        count={groupSessions.length}
+                        count={groupSessions.length + groupRetained.length}
                         anchor={anchor}
                         isEditing={editingGroupId === group.id}
                         editingName={editingGroupName}
@@ -995,21 +1016,68 @@ export default function SessionList({
                         }}
                       />
                       {!group.collapsed && renderSessionRows(groupSessions, items, group.color)}
+                      {!group.collapsed && groupRetained.map((item) => (
+                        <RetainedRemoteSessionRow
+                          key={item.sessionId}
+                          item={item}
+                          titleOverride={organization.sessions[item.sessionId]?.title}
+                          showHostInfo={showHostInfo}
+                          showProjectName={showProjectName}
+                          hostOffline={hostStatuses.some((h) => h.host === item.host && !h.ok)}
+                          onResume={async () => {
+                            const created = await resumeRetainedSession(item.sessionId)
+                            if (created) onSelect(created.id)
+                          }}
+                          onDismiss={() => void dismissRetainedSession(item.sessionId)}
+                        />
+                      ))}
                     </section>
                   ))}
                 </SortableContext>
-                {ungroupedSessions.length > 0 && (
+                {(ungroupedSessions.length > 0 || ungroupedRetainedSessions.length > 0) && (
                   <section data-testid="ungrouped-sessions">
                     <div className="flex items-center justify-between px-3 py-1.5 text-[10px] font-medium uppercase tracking-wide text-muted">
                       <span>{t('Ungrouped')}</span>
-                      <span>{ungroupedSessions.length}</span>
+                      <span>{ungroupedSessions.length + ungroupedRetainedSessions.length}</span>
                     </div>
                     {renderSessionRows(ungroupedSessions, ungroupedItems)}
+                    {ungroupedRetainedSessions.map((item) => (
+                      <RetainedRemoteSessionRow
+                        key={item.sessionId}
+                        item={item}
+                        titleOverride={organization.sessions[item.sessionId]?.title}
+                        showHostInfo={showHostInfo}
+                        showProjectName={showProjectName}
+                        hostOffline={hostStatuses.some((h) => h.host === item.host && !h.ok)}
+                        onResume={async () => {
+                          const created = await resumeRetainedSession(item.sessionId)
+                          if (created) onSelect(created.id)
+                        }}
+                        onDismiss={() => void dismissRetainedSession(item.sessionId)}
+                      />
+                    ))}
                   </section>
                 )}
               </>
             ) : (
-              renderSessionRows(visualSessions, visualItems)
+              <>
+                {renderSessionRows(visualSessions, visualItems)}
+                {visibleRetainedSessions.map((item) => (
+                  <RetainedRemoteSessionRow
+                    key={item.sessionId}
+                    item={item}
+                    titleOverride={organization.sessions[item.sessionId]?.title}
+                    showHostInfo={showHostInfo}
+                    showProjectName={showProjectName}
+                    hostOffline={hostStatuses.some((h) => h.host === item.host && !h.ok)}
+                    onResume={async () => {
+                      const created = await resumeRetainedSession(item.sessionId)
+                      if (created) onSelect(created.id)
+                    }}
+                    onDismiss={() => void dismissRetainedSession(item.sessionId)}
+                  />
+                ))}
+              </>
             )}
           </div>
         </DndContext>
@@ -1098,6 +1166,102 @@ export default function SessionList({
         <WorkspacePresets profileId={organizationProfileId} sessions={sortedSessions} onClose={() => setPresetsOpen(false)} />
       )}
     </aside>
+  )
+}
+
+interface RetainedRemoteSessionRowProps {
+  item: RetainedRemoteSessionView
+  titleOverride?: string
+  showHostInfo: boolean
+  showProjectName: boolean
+  hostOffline: boolean
+  onResume: () => void
+  onDismiss: () => void
+}
+
+function RetainedRemoteSessionRow({
+  item,
+  titleOverride,
+  showHostInfo,
+  showProjectName,
+  hostOffline,
+  onResume,
+  onDismiss,
+}: RetainedRemoteSessionRowProps) {
+  const t = useTranslation()
+  const displayName = titleOverride?.trim() || item.windowName || item.tmuxName
+  const directoryLeaf = getPathLeaf(item.projectPath)
+  const effectiveStatus = hostOffline && item.status !== 'resuming' ? 'offline' : item.status
+  const statusLabel =
+    effectiveStatus === 'resuming'
+      ? t('Resuming…')
+      : effectiveStatus === 'offline'
+        ? (item.canAutoResume ? t('Waiting for host') : t('Host offline'))
+        : effectiveStatus === 'failed'
+          ? t('Resume failed')
+          : item.canAutoResume
+            ? t('Disconnected')
+            : t('Needs reopen')
+  const actionLabel = item.canAutoResume ? t('Resume') : t('Reopen')
+  const actionDisabled = effectiveStatus === 'offline' || effectiveStatus === 'resuming'
+
+  return (
+    <div
+      data-testid="retained-remote-session-card"
+      data-retained-session-id={item.sessionId}
+      className="group flex items-start justify-between gap-2 border-b border-border/50 bg-surface/40 px-3 py-2 text-xs opacity-80 transition-opacity hover:opacity-100"
+    >
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex items-center gap-1.5">
+          {item.agentType && <AgentIcon agentType={item.agentType} className="h-3.5 w-3.5 shrink-0 opacity-70" />}
+          <span className="truncate font-medium text-secondary">{displayName}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+          <span
+            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              effectiveStatus === 'failed'
+                ? 'bg-danger/15 text-danger'
+                : effectiveStatus === 'resuming'
+                  ? 'bg-accent/15 text-accent'
+                  : 'bg-amber-500/15 text-approval'
+            }`}
+            title={item.statusMessage}
+          >
+            {effectiveStatus === 'resuming' && (
+              <SpinnerIcon width={ICON_SIZE.pill} height={ICON_SIZE.pill} className="animate-spin" />
+            )}
+            {statusLabel}
+          </span>
+          {showHostInfo && <HostBadge name={item.host} className="text-[10px]" />}
+          {showProjectName && directoryLeaf && (
+            <ProjectBadge name={directoryLeaf} fullPath={item.projectPath} className="text-[10px]" />
+          )}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1 pt-0.5">
+        <button
+          type="button"
+          data-testid="retained-remote-resume-button"
+          disabled={actionDisabled}
+          onClick={onResume}
+          className="flex h-6 items-center gap-1 rounded border border-border bg-elevated px-2 text-[11px] font-medium text-primary transition-colors hover:bg-hover disabled:opacity-40"
+          title={item.canAutoResume ? t('Resume remote session') : t('Reopen remote shell')}
+        >
+          <RefreshCcw01Icon width={ICON_SIZE.pill} height={ICON_SIZE.pill} />
+          {actionLabel}
+        </button>
+        <button
+          type="button"
+          data-testid="retained-remote-dismiss-button"
+          onClick={onDismiss}
+          className="flex h-6 w-6 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-primary"
+          title={t('Remove from workspace')}
+          aria-label={t('Remove from workspace')}
+        >
+          <XCloseIcon width={ICON_SIZE.pill} height={ICON_SIZE.pill} />
+        </button>
+      </div>
+    </div>
   )
 }
 

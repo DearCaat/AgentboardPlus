@@ -18,6 +18,19 @@ import { bodyLimit } from 'hono/body-limit'
 import { parseSessionOrganization } from './sessionOrganization'
 import { mapWithConcurrency } from './mapWithConcurrency'
 import { presetHarnesses, remapPresetOrganization, validPresetConversationId, type PresetTerminal, type WorkspacePreset } from './workspacePresets'
+import {
+  AUTO_RESUME_BACKOFF_MS,
+  buildRemoteResumeCommand,
+  HostRecoveryTracker,
+  MAX_AUTO_RESUME_ATTEMPTS,
+  parkDisplacedRetainedId,
+  parseRetainedRemoteRecords,
+  reconcileRetainedRecords,
+  retainedKey,
+  tmuxTargetKey,
+  toRetainedView,
+  type RetainedRemoteRecord,
+} from './workspaceRemoteRetention'
 import { config, isValidHostname } from './config'
 import { PreviewServers } from './outputs/previewServers'
 import { PreviewCertificates } from './outputs/certificates'
@@ -1336,6 +1349,7 @@ async function refreshSessionsAsync(): Promise<void> {
         if (gen !== refreshGeneration) continue
         const withOverrides = applyForceWorkingOverrides(observed)
         registry.replaceSessions(mergeRemoteSessions(withOverrides))
+        reconcileAllWorkspaceRetainedSessions()
         const hydrateMs = Math.round(performance.now() - tHydrate)
         if (hydrateMs > 50) {
           logger.debug('session_refresh_hydrate_slow', { hydrateMs, sessionCount: sessions.length })
@@ -1367,6 +1381,7 @@ async function refreshSessionsAsync(): Promise<void> {
         if (gen !== refreshGeneration) continue
         const withOverrides = applyForceWorkingOverrides(observed)
         registry.replaceSessions(mergeRemoteSessions(withOverrides))
+        reconcileAllWorkspaceRetainedSessions()
         return
       }
     }
@@ -1665,6 +1680,7 @@ app.put('/api/workspace/session-conversation', bodyLimit({ maxSize: 2048 }), asy
   const lastResponseAt = updated.agentSessionId === conversationId ? updated.lastResponseAt : undefined
   const patch = { agentSessionId: conversationId, lastResponseAt }
   registry.updateSession(session.id, patch)
+  reconcileAllWorkspaceRetainedSessions()
   return c.json(sessionSummary({ ...updated, ...patch }), 200, { 'Cache-Control': 'no-store' })
 })
 
@@ -1689,16 +1705,335 @@ function openWorkspaces(access: BoardAccess): OpenWorkspace[] {
   return JSON.parse(db.getAppSetting(workspaceListKey(access)) ?? '[]')
 }
 
+const retainedRemoteKey = (profileId: string) => 'board_retained_remote_sessions:' + profileId
+const hostRecoveryTracker = new HostRecoveryTracker()
+const retainedResumeInFlight = new Set<string>()
+const hostAutoResumeInFlight = new Map<string, number>()
+const tmuxTargetResumeInFlight = new Set<string>()
+const MAX_CONCURRENT_AUTO_RESUMES_PER_HOST = 2
+
+function allBoardProfiles(): BoardAccess[] {
+  return [
+    administrator,
+    ...boardAccess.grants.list()
+      .filter((grant) => !grant.revokedAt)
+      .map((grant) => ({ role: 'shared' as const, id: grant.id, hosts: grant.hosts })),
+  ]
+}
+
+function loadRetainedRecords(profileId: string): RetainedRemoteRecord[] {
+  return parseRetainedRemoteRecords(db.getAppSetting(retainedRemoteKey(profileId)))
+}
+
+function saveRetainedRecords(profileId: string, records: RetainedRemoteRecord[]): void {
+  db.setAppSetting(retainedRemoteKey(profileId), JSON.stringify(records))
+}
+
+function loadOrganizationObject(access: BoardAccess, workspaceId: string) {
+  const saved = db.getAppSetting(organizationKey(access, workspaceId))
+  return saved ? JSON.parse(saved) : { groups: [], sessions: {} }
+}
+
+function workspaceMembershipForAccess(access: BoardAccess): Map<string, Set<string>> {
+  const membership = new Map<string, Set<string>>()
+  const defaultOrg = loadOrganizationObject(access, 'default')
+  const defaultIds = new Set<string>()
+  if (defaultOrg && typeof defaultOrg.sessions === 'object' && defaultOrg.sessions) {
+    for (const [id, entry] of Object.entries(defaultOrg.sessions as Record<string, { title?: string; groupId?: string }>)) {
+      if (entry && (entry.groupId || entry.title)) defaultIds.add(id)
+    }
+  }
+  membership.set('default', defaultIds)
+  for (const ws of openWorkspaces(access)) {
+    if (ws.id === 'default') continue
+    membership.set(ws.id, new Set(ws.sessionIds))
+  }
+  return membership
+}
+
+function applyRetainedRemap(access: BoardAccess, workspaceId: string, oldSessionId: string, newSessionId: string): void {
+  if (oldSessionId === newSessionId) return
+  const map = new Map([[oldSessionId, newSessionId]])
+  const org = loadOrganizationObject(access, workspaceId)
+  const remappedOrg = remapPresetOrganization(org, map)
+  db.setAppSetting(organizationKey(access, workspaceId), JSON.stringify(remappedOrg))
+  if (workspaceId !== 'default') {
+    const open = openWorkspaces(access)
+    const target = open.find((entry) => entry.id === workspaceId)
+    if (target) {
+      target.sessionIds = [...new Set(target.sessionIds.map((id) => map.get(id) ?? id))]
+      db.setAppSetting(workspaceListKey(access), JSON.stringify(open))
+    }
+  }
+}
+
+function purgeRetainedRemoteSessions(sessionIds: Iterable<string>): void {
+  const removed = new Set(sessionIds)
+  if (removed.size === 0) return
+  let anyChanged = false
+  for (const access of allBoardProfiles()) {
+    const profileId = boardProfileId(access)
+    const current = loadRetainedRecords(profileId)
+    const filtered = current.filter((rec) => !removed.has(rec.sessionId))
+    if (filtered.length !== current.length) {
+      saveRetainedRecords(profileId, filtered)
+      anyChanged = true
+    }
+  }
+  if (anyChanged) {
+    broadcast({ type: 'workspace-changed' })
+  }
+}
+
+async function findRemoteTmuxSessionId(host: string, tmuxName: string): Promise<string | undefined> {
+  const res = await runRemoteTmux(host, ['list-sessions', '-F', '#{session_id}\t#{session_name}'])
+  if (res.exitCode !== 0) return undefined
+  for (const line of res.stdout.split('\n')) {
+    const [sessionId, sessionName] = line.split('\t')
+    if (sessionId && sessionName?.trim() === tmuxName) return sessionId.trim()
+  }
+  return undefined
+}
+
+async function executeRetainedResume(
+  access: BoardAccess,
+  record: RetainedRemoteRecord,
+  mode: 'auto' | 'manual',
+): Promise<{ ok: true; session: Session } | { ok: false; error: string }> {
+  const profileId = boardProfileId(access)
+  const flightKey = `${profileId}\0${retainedKey(record.workspaceId, record.sessionId)}`
+  const targetKey = tmuxTargetKey(record.host, record.tmuxName)
+  if (retainedResumeInFlight.has(flightKey)) {
+    return { ok: false, error: 'Resume already in progress' }
+  }
+  if (!allowedWorkspaceHosts(access).includes(record.host)) {
+    return { ok: false, error: 'This token cannot access the saved host' }
+  }
+  const built = buildRemoteResumeCommand(record, getResumeCommandTemplate, workspaceShell, config.tmuxSession)
+  if (mode === 'auto' && !built.isResume) {
+    return { ok: false, error: 'Manual reopen required' }
+  }
+  if (mode === 'auto') {
+    const currentHostCount = hostAutoResumeInFlight.get(record.host) ?? 0
+    if (currentHostCount >= MAX_CONCURRENT_AUTO_RESUMES_PER_HOST || tmuxTargetResumeInFlight.has(targetKey)) {
+      return { ok: false, error: 'Host resume concurrency limit reached' }
+    }
+    hostAutoResumeInFlight.set(record.host, currentHostCount + 1)
+    tmuxTargetResumeInFlight.add(targetKey)
+  }
+  retainedResumeInFlight.add(flightKey)
+  try {
+    const existingSessionId = await findRemoteTmuxSessionId(record.host, record.tmuxName).catch(() => undefined)
+    const created = await createWorkspaceTerminal({
+      host: record.host,
+      name: record.tmuxName,
+      directory: record.projectPath,
+      identify: () => access,
+      command: built.command,
+      existingSessionId,
+      windowName: record.windowName,
+    })
+    if (!created.ok) {
+      const latest = loadRetainedRecords(profileId)
+      const next = latest.map((entry) => {
+        if (entry.workspaceId !== record.workspaceId || entry.sessionId !== record.sessionId) return entry
+        if (mode === 'auto') {
+          const attempts = entry.autoResumeAttempts + 1
+          const delay = AUTO_RESUME_BACKOFF_MS[Math.min(attempts - 1, AUTO_RESUME_BACKOFF_MS.length - 1)]!
+          return {
+            ...entry,
+            autoResumeAttempts: attempts,
+            nextRetryAt: attempts >= MAX_AUTO_RESUME_ATTEMPTS ? undefined : Date.now() + delay,
+            status: attempts >= MAX_AUTO_RESUME_ATTEMPTS ? 'failed' as const : 'offline' as const,
+            statusMessage: created.error,
+          }
+        }
+        return {
+          ...entry,
+          status: 'failed' as const,
+          statusMessage: created.error,
+        }
+      })
+      saveRetainedRecords(profileId, next)
+      broadcast({ type: 'workspace-changed' })
+      logger.warn('workspace_remote_resume_failed', {
+        profileId,
+        workspaceId: record.workspaceId,
+        host: record.host,
+        sessionId: record.sessionId,
+        mode,
+        error: created.error,
+      })
+      return { ok: false, error: created.error }
+    }
+
+    if (built.isResume && record.agentType && record.agentSessionId) {
+      const boundSession: Session = {
+        ...created.session,
+        agentType: record.agentType,
+        agentSessionId: record.agentSessionId,
+      }
+      db.setAppSetting(remoteConversationKey(boundSession), record.agentSessionId)
+      registry.updateSession(created.session.id, {
+        agentType: record.agentType,
+        agentSessionId: record.agentSessionId,
+      })
+      created.session.agentType = record.agentType
+      created.session.agentSessionId = record.agentSessionId
+    }
+
+    let latest = loadRetainedRecords(profileId)
+    // If tmux recycled a window ID (@0/@1) that still belongs to another non-live
+    // retained record in this workspace, park that displaced record first so
+    // remapping never overwrites its organization entry or conversation ID.
+    if (created.session.id !== record.sessionId) {
+      const displaced = latest.find(
+        (entry) =>
+          entry.workspaceId === record.workspaceId &&
+          entry.sessionId === created.session.id &&
+          entry.status !== 'live',
+      )
+      if (displaced) {
+        const usedIds = new Set(
+          latest.filter((entry) => entry.workspaceId === record.workspaceId).map((entry) => entry.sessionId),
+        )
+        const parkedId = parkDisplacedRetainedId(displaced.sessionId, usedIds)
+        applyRetainedRemap(access, record.workspaceId, displaced.sessionId, parkedId)
+        latest = latest.map((entry) =>
+          entry === displaced ? { ...entry, sessionId: parkedId } : entry,
+        )
+      }
+    }
+    applyRetainedRemap(access, record.workspaceId, record.sessionId, created.session.id)
+    const nowIso = new Date().toISOString()
+    const deduped: RetainedRemoteRecord[] = []
+    for (const entry of latest) {
+      if (entry.workspaceId === record.workspaceId && entry.sessionId === record.sessionId) {
+        deduped.push({
+          ...entry,
+          sessionId: created.session.id,
+          tmuxWindow: created.session.tmuxWindow,
+          remoteTmuxIdentity: created.identity,
+          lastSeenAt: nowIso,
+          missingSince: undefined,
+          status: 'live' as const,
+          statusMessage: undefined,
+          autoResumeAttempts: 0,
+          nextRetryAt: undefined,
+        })
+      } else if (entry.workspaceId === record.workspaceId && entry.sessionId === created.session.id) {
+        // Drop any stale duplicate for the newly assigned live sessionId
+        continue
+      } else {
+        deduped.push(entry)
+      }
+    }
+    saveRetainedRecords(profileId, deduped)
+    broadcast({ type: 'workspace-changed' })
+    logger.info('workspace_remote_resumed', {
+      profileId,
+      workspaceId: record.workspaceId,
+      host: record.host,
+      oldSessionId: record.sessionId,
+      newSessionId: created.session.id,
+      mode,
+      isResume: built.isResume,
+    })
+    return { ok: true, session: created.session }
+  } finally {
+    retainedResumeInFlight.delete(flightKey)
+    if (mode === 'auto') {
+      tmuxTargetResumeInFlight.delete(targetKey)
+      const count = hostAutoResumeInFlight.get(record.host) ?? 1
+      if (count <= 1) hostAutoResumeInFlight.delete(record.host)
+      else hostAutoResumeInFlight.set(record.host, count - 1)
+      // Kick next wave of queued auto-resumes (e.g. @1 after @0) immediately.
+      setTimeout(() => reconcileAllWorkspaceRetainedSessions(), 0)
+    }
+  }
+}
+
+function reconcileAllWorkspaceRetainedSessions(): void {
+  const now = Date.now()
+  const allLive = registry.getAll()
+  const hostOkMap = new Map<string, boolean>()
+  const hostRecoveredSet = new Set<string>()
+  const liveByHost = new Map<string, Session[]>()
+  for (const session of allLive) {
+    if (!session.remote || !session.host) continue
+    const list = liveByHost.get(session.host)
+    if (list) list.push(session)
+    else liveByHost.set(session.host, [session])
+  }
+  for (const status of remotePoller.getHostStatuses()) {
+    hostOkMap.set(status.host, status.ok)
+    const obs = hostRecoveryTracker.observe(status.host, status.ok, liveByHost.get(status.host) ?? [], now)
+    if (obs.recovered) hostRecoveredSet.add(status.host)
+  }
+
+  const explicitlyRemoved = new Set(remoteSessionTombstones.keys())
+  let anyBroadcastNeeded = false
+
+  for (const access of allBoardProfiles()) {
+    const profileId = boardProfileId(access)
+    const membership = workspaceMembershipForAccess(access)
+    const existing = loadRetainedRecords(profileId)
+    const profileInFlight = new Set<string>()
+    const prefix = profileId + '\0'
+    for (const key of retainedResumeInFlight) {
+      if (key.startsWith(prefix)) profileInFlight.add(key.slice(prefix.length))
+    }
+
+    const reconciled = reconcileRetainedRecords({
+      existing,
+      workspaceMembership: membership,
+      liveSessions: allLive.filter((session) => canUseSession(access, session)),
+      hostOk: hostOkMap,
+      hostRecovered: hostRecoveredSet,
+      explicitlyRemovedIds: explicitlyRemoved,
+      inFlightKeys: profileInFlight,
+      inFlightByHost: hostAutoResumeInFlight,
+      inFlightByTmuxTarget: tmuxTargetResumeInFlight,
+      maxConcurrentPerHost: MAX_CONCURRENT_AUTO_RESUMES_PER_HOST,
+      getTemplate: getResumeCommandTemplate,
+      baseTmuxSession: config.tmuxSession,
+      now,
+    })
+
+    for (const remap of reconciled.remaps) {
+      applyRetainedRemap(access, remap.workspaceId, remap.oldSessionId, remap.newSession.id)
+    }
+
+    if (reconciled.changed || reconciled.remaps.length > 0) {
+      saveRetainedRecords(profileId, reconciled.records)
+      anyBroadcastNeeded = true
+    }
+
+    for (const rec of reconciled.toAutoResume) {
+      fireAndForget(executeRetainedResume(access, rec, 'auto'), 'workspaceAutoResume')
+    }
+  }
+
+  if (anyBroadcastNeeded) {
+    broadcast({ type: 'workspace-changed' })
+  }
+}
+
 function workspaceView(access: BoardAccess) {
   const open = openWorkspaces(access)
   const savedId = db.getAppSetting(activeWorkspaceKey(access))
   const active = open.find(workspace => workspace.id === (savedId ?? 'default'))
   const id = active?.id ?? 'default'
   const saved = db.getAppSetting(organizationKey(access, id))
+  const retainedSessions = loadRetainedRecords(boardProfileId(access))
+    .filter((rec) => rec.workspaceId === id && !registry.get(rec.sessionId))
+    .map((rec) => toRetainedView(rec, getResumeCommandTemplate, config.tmuxSession))
+    .filter((view): view is NonNullable<typeof view> => view !== null)
   return {
     organization: saved ? JSON.parse(saved) : { groups: [], sessions: {} },
     workspace: { id, sessionIds: active?.sessionIds ?? null },
     workspaces: [{ id: 'default', name: 'Default' }, ...open.filter(entry => entry.id !== 'default').map(({ id, name }) => ({ id, name }))],
+    retainedSessions,
   }
 }
 
@@ -1743,7 +2078,63 @@ app.put(organizationPath, bodyLimit({ maxSize: 1024 * 1024 }), async (c) => {
     db.setAppSetting(workspaceListKey(access), JSON.stringify(open))
   }
   db.setAppSetting(organizationKey(access, workspaceId), JSON.stringify(organization))
+  reconcileAllWorkspaceRetainedSessions()
   return c.json({ ok: true }, 200, organizationHeaders)
+})
+
+app.post('/api/workspace/retained/:sessionId/resume', async (c) => {
+  const access = accessForPreset(c)
+  if (!access) return c.json({ error: 'Access changed. Refresh to continue.' }, 403, organizationHeaders)
+  const sessionId = decodeURIComponent(c.req.param('sessionId'))
+  const workspaceId = c.req.header('X-AgentBoard-Workspace') ?? 'default'
+  const profileId = boardProfileId(access)
+  const record = loadRetainedRecords(profileId).find(
+    (entry) => entry.workspaceId === workspaceId && entry.sessionId === sessionId,
+  )
+  if (!record) return c.json({ error: 'Retained session not found' }, 404, organizationHeaders)
+  if (!remotePoller.getHostStatus(record.host).ok) {
+    return c.json({ error: 'Host is currently offline' }, 409, organizationHeaders)
+  }
+  const result = await executeRetainedResume(access, record, 'manual')
+  if (!result.ok) {
+    return c.json({ error: result.error, ...workspaceView(access) }, 422, organizationHeaders)
+  }
+  return c.json({ ...workspaceView(access), session: sessionSummary(result.session) }, 200, organizationHeaders)
+})
+
+app.delete('/api/workspace/retained/:sessionId', (c) => {
+  const access = accessForPreset(c)
+  if (!access) return c.json({ error: 'Access changed. Refresh to continue.' }, 403, organizationHeaders)
+  const sessionId = decodeURIComponent(c.req.param('sessionId'))
+  const workspaceId = c.req.header('X-AgentBoard-Workspace') ?? 'default'
+  const profileId = boardProfileId(access)
+  const records = loadRetainedRecords(profileId)
+  const remaining = records.filter((entry) => !(entry.workspaceId === workspaceId && entry.sessionId === sessionId))
+  if (remaining.length !== records.length) {
+    saveRetainedRecords(profileId, remaining)
+  }
+  const org = loadOrganizationObject(access, workspaceId)
+  if (org && typeof org.sessions === 'object' && org.sessions && sessionId in org.sessions) {
+    delete org.sessions[sessionId]
+    if (Array.isArray(org.groups)) {
+      for (const group of org.groups) {
+        if (Array.isArray(group.sessionOrder)) {
+          group.sessionOrder = group.sessionOrder.filter((id: string) => id !== sessionId)
+        }
+      }
+    }
+    db.setAppSetting(organizationKey(access, workspaceId), JSON.stringify(org))
+  }
+  if (workspaceId !== 'default') {
+    const open = openWorkspaces(access)
+    const ws = open.find((entry) => entry.id === workspaceId)
+    if (ws && ws.sessionIds.includes(sessionId)) {
+      ws.sessionIds = ws.sessionIds.filter((id) => id !== sessionId)
+      db.setAppSetting(workspaceListKey(access), JSON.stringify(open))
+    }
+  }
+  broadcast({ type: 'workspace-changed' })
+  return c.json(workspaceView(access), 200, organizationHeaders)
 })
 
 const presetsPath = '/api/workspace/presets'
@@ -2359,6 +2750,7 @@ app.post('/api/workspace/close-tmux', async (c) => {
         remoteSessionNameOverrides.delete(id)
         remoteSessionTombstones.set(id, Date.now())
       }
+      purgeRetainedRemoteSessions(removedIds)
     }
     refreshGeneration++
     registry.replaceSessions(registry.getAll().filter(entry => !removedIds.has(entry.id)))
@@ -4314,6 +4706,7 @@ async function handleKill(
       }
       remoteSessionNameOverrides.delete(sessionId)
       remoteSessionTombstones.set(sessionId, Date.now())
+      purgeRetainedRemoteSessions([sessionId])
       const remaining = registry.getAll().filter((item) => item.id !== sessionId)
       registry.replaceSessions(remaining)
       logger.info('session_kill_completed', {

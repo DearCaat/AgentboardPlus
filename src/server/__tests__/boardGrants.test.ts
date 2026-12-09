@@ -66,5 +66,11 @@ describe('server-scoped board access', () => {
     expect(sharedHttpAllowed('POST', '/api/workspace/terminals')).toBe(true)
     expect(sharedHttpAllowed('GET', '/api/workspace/tmux-session')).toBe(true)
     expect(sharedHttpAllowed('POST', '/api/workspace/close-tmux')).toBe(true)
+    expect(sharedHttpAllowed('POST', '/api/workspace/retained/session-1/resume')).toBe(true)
+    expect(sharedHttpAllowed('DELETE', '/api/workspace/retained/session-1')).toBe(true)
+    expect(sharedHttpAllowed('GET', '/api/workspace/retained/session-1')).toBe(false)
+    expect(visibleBoardMessage(access, { type: 'workspace-changed' }, () => undefined)).toEqual({
+      type: 'workspace-changed',
+    })
   })
 })
