@@ -1171,7 +1171,9 @@ describe('orphan agentboard-ws-* view session cleanup', () => {
     expect(second.orphans.sort()).toEqual(['agentboard-ws-orphan-old', 'agentboard-ws-starting-2'])
 
     const cmd = buildReapOrphanWsCommand(['agentboard-ws-orphan-old', 'paper', 'agentbus'], 'agentboard')
-    expect(cmd).toContain('=agentboard-ws-orphan-old')
+    expect(cmd).toContain('display-message -p -t =agentboard-ws-orphan-old:')
+    expect(cmd).toContain('kill-session -t =agentboard-ws-orphan-old')
+    expect(cmd).toContain('agentboard-ws-orphan-old;')
     expect(cmd).not.toContain('paper')
     expect(cmd).not.toContain('agentbus')
   })

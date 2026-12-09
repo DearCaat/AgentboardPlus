@@ -347,8 +347,10 @@ function findOrphanWsSessions(
 
 /**
  * Build a safe remote shell command to reap detached `${tmuxSessionPrefix}-ws-*`
- * view sessions using exact tmux session matching (`=name`) and an atomic
- * `#{session_attached} = 0` re-check right before killing.
+ * view sessions using exact tmux session matching (`=name:` for display-message
+ * target-pane resolution across tmux 3.2a-3.8, `=name` for kill-session) and an
+ * atomic `#{session_attached} = 0` re-check right before killing. Echoes only
+ * the session names that were actually killed.
  */
 function buildReapOrphanWsCommand(orphans: string[], tmuxSessionPrefix: string): string {
   const prefix = tmuxSessionPrefix.trim()
@@ -357,9 +359,10 @@ function buildReapOrphanWsCommand(orphans: string[], tmuxSessionPrefix: string):
   const clauses: string[] = []
   for (const name of orphans) {
     if (!name.startsWith(wsPrefix) || name.length <= wsPrefix.length || !/^[A-Za-z0-9_.-]+$/.test(name)) continue
-    const exactTarget = shellQuote(`=${name}`)
+    const paneTarget = shellQuote(`=${name}:`)
+    const sessionTarget = shellQuote(`=${name}`)
     clauses.push(
-      `{ [ "$(tmux -u display-message -p -t ${exactTarget} '#{session_attached}' 2>/dev/null)" = "0" ] && tmux -u kill-session -t ${exactTarget} 2>/dev/null; } || true;`
+      `{ [ "$(tmux -u display-message -p -t ${paneTarget} '#{session_attached}' 2>/dev/null)" = "0" ] && tmux -u kill-session -t ${sessionTarget} 2>/dev/null && printf '%s\\n' ${shellQuote(name)}; } || true;`
     )
   }
   return clauses.join(' ')
@@ -371,12 +374,13 @@ async function reapOrphanWsSessions(
   timeoutMs: number,
   tmuxSessionPrefix: string,
   orphans: string[],
-): Promise<void> {
+): Promise<string[]> {
   const cmd = buildReapOrphanWsCommand(orphans, tmuxSessionPrefix)
-  if (!cmd) return
+  if (!cmd) return []
+  const allowed = new Set(orphans)
   try {
     const proc = Bun.spawn(['ssh', ...sshOptions, host, cmd], {
-      stdout: 'ignore',
+      stdout: 'pipe',
       stderr: 'ignore',
       env: { ...process.env },
     })
@@ -384,15 +388,24 @@ async function reapOrphanWsSessions(
       try { proc.kill?.() } catch { /* ignore */ }
     }, timeoutMs)
     try {
-      const exitCode = await proc.exited
+      const [exitCode, stdout] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+      ])
       if (exitCode === 0) {
-        logger.info('remote_orphan_ws_sessions_reaped', { host, count: orphans.length, sessions: orphans })
+        const reaped = stdout.split('\n').map((line) => line.trim()).filter((name) => allowed.has(name))
+        if (reaped.length > 0) {
+          logger.info('remote_orphan_ws_sessions_reaped', { host, count: reaped.length, sessions: reaped })
+        }
+        return reaped
       }
+      return []
     } finally {
       clearTimeout(timer)
     }
   } catch (error) {
     logger.warn('remote_orphan_ws_reap_failed', { host, error: String(error) })
+    return []
   }
 }
 
@@ -645,8 +658,8 @@ async function pollHost(
     )
     detachedWsSessions = orphanScan.detached
     if (orphanScan.orphans.length > 0) {
-      await reapOrphanWsSessions(host, sshOptions, timeoutMs, tmuxSessionPrefix, orphanScan.orphans)
-      for (const reaped of orphanScan.orphans) detachedWsSessions.delete(reaped)
+      const reapedList = await reapOrphanWsSessions(host, sshOptions, timeoutMs, tmuxSessionPrefix, orphanScan.orphans)
+      for (const reaped of reapedList) detachedWsSessions.delete(reaped)
     }
   }
 
