@@ -16,11 +16,18 @@ export interface RelayOptions {
   allowedOrigins: string[]
   accessGrantsFile?: string
 }
+export interface MainThreadHealth {
+  eventLoopLagMs: number
+  maxEventLoopLagMs: number
+  sqliteProbeMs: number | null
+}
+
 export type ParentToRelay =
   | { type: 'init'; options: RelayOptions; sessions: TerminalSession[] }
   | { type: 'bind'; hostname: string }
   | { type: 'send'; id: string; payload: string }
   | { type: 'sessions'; sessions: TerminalSession[]; terminalColorsEnabled: boolean }
+  | { type: 'main-health'; health: MainThreadHealth }
   | { type: 'access-grants-changed'; closeId?: string }
   | { type: 'shutdown' }
 export type RelayToParent =

@@ -9,13 +9,14 @@ import { crossOriginRejection, needsOriginCheck, originPolicy } from './requestO
 import { createBoardAccessGate } from './boardAccess'
 import { sharedHttpAllowed } from './boardGrants'
 import { CATALOG_VERSION, catalogVersionFromUrl } from '../shared/catalogProtocol'
+import { probeRemoteHostHealth } from './serverHealth'
 
 let boardAccess: ReturnType<typeof createBoardAccessGate>
 const ctx = self as DedicatedWorkerGlobalScope
 const sockets = new Map<string, ServerWebSocket<RelaySocketData>>()
 const servers: Server<RelaySocketData>[] = []
 const post = (message: RelayToParent) => ctx.postMessage(message)
-const leases = new TerminalLeases(message => post(message))
+const leases = new TerminalLeases(message => post(message), { probeHostHealth: (host, tmuxTarget) => probeRemoteHostHealth(host, tmuxTarget) })
 let options: RelayOptions
 
 function bind(hostname: string) {
@@ -94,6 +95,7 @@ ctx.onmessage = async (event: MessageEvent<ParentToRelay>) => {
       return
     case 'bind': bind(message.hostname); return
     case 'sessions': leases.update(message.sessions, message.terminalColorsEnabled); return
+    case 'main-health': leases.updateMainHealth(message.health); return
     case 'send': {
       const socket = sockets.get(message.id)
       if (socket) leases.send(socket, message.payload)

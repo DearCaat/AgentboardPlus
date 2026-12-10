@@ -14,6 +14,9 @@ import {
 } from '../stores/sessionOrganizationStore'
 import { useOnClickOutside } from '../hooks/useOnClickOutside'
 import { useEscapeToClose } from '../hooks/useEscapeToClose'
+import { getWebSocketHealthSnapshot } from '../hooks/useWebSocket'
+import { useBrowserPerf } from '../utils/browserPerfMonitor'
+import { classifyBottleneck } from '../utils/bottleneckDiagnosis'
 import { getConnectionStatusText } from '../utils/sessionStatus'
 import {
   AlertTriangleIcon,
@@ -42,6 +45,14 @@ function formatRate(bytesPerSec: number | undefined): string {
   return `${value} B/s`
 }
 
+function formatBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return '—'
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  if (bytes >= 1024 * 1024) return `${Math.round(bytes / (1024 * 1024))} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${Math.round(bytes)} B`
+}
+
 function formatProbe(probe: RemoteChannelProbe | undefined, t: ReturnType<typeof useTranslation>): string {
   if (!probe) return t('Not tested')
   if (probe.ok && probe.rttMs !== null) return `${probe.rttMs} ms`
@@ -55,6 +66,24 @@ function probeSeverity(probe: RemoteChannelProbe | undefined): 'good' | 'warn' |
   if (!probe.ok) return probe.state === 'no-socket' ? 'neutral' : 'bad'
   if (probe.rttMs !== null && probe.rttMs >= 1500) return 'warn'
   return 'good'
+}
+
+function translateVerdictTitle(title: string, t: ReturnType<typeof useTranslation>): string {
+  switch (title) {
+    case 'Browser rendering stalled': return t('Browser rendering stalled')
+    case 'Browser rendering lag': return t('Browser rendering lag')
+    case 'WebSocket disconnected': return t('WebSocket disconnected')
+    case 'SSH channel unreachable': return t('SSH channel unreachable')
+    case 'SSH latency very high': return t('SSH latency very high')
+    case 'High network / SSH latency': return t('High network / SSH latency')
+    case 'Terminal output congested': return t('Terminal output congested')
+    case 'Heavy terminal output': return t('Heavy terminal output')
+    case 'AgentBoard server overloaded': return t('AgentBoard server overloaded')
+    case 'AgentBoard server busy': return t('AgentBoard server busy')
+    case 'Remote host resource critical': return t('Remote host resource critical')
+    case 'Remote host under load': return t('Remote host under load')
+    default: return t('Healthy — no bottleneck detected')
+  }
 }
 
 export default function ConnectionMenu({
@@ -81,6 +110,8 @@ export default function ConnectionMenu({
   const [reconnecting, setReconnecting] = useState<TerminalReconnectScope | null>(null)
   const [confirmHostReset, setConfirmHostReset] = useState(false)
   const [actionMessage, setActionMessage] = useState<string | null>(null)
+
+  const browserPerf = useBrowserPerf(open)
 
   const containerRef = useRef<HTMLDivElement>(null)
   const nextReqIdRef = useRef(0)
@@ -133,6 +164,7 @@ export default function ConnectionMenu({
 
   const requestDiagnostics = useCallback((probe: boolean) => {
     if (!sessionId || connectionStatus !== 'connected') return
+    if (!probe && pendingDiagRef.current?.probe) return
     const requestId = ++nextReqIdRef.current
     pendingDiagRef.current = { requestId, startedAt: performance.now(), probe }
     if (probe) {
@@ -178,7 +210,16 @@ export default function ConnectionMenu({
           const rtt = Math.max(0, Math.round(performance.now() - pending.startedAt))
           setWsRttMs(rtt)
         }
-        setDiagnostics(message.diagnostics)
+        setDiagnostics((prev) => {
+          const incoming = message.diagnostics
+          const sameSession = prev && prev.sessionId === incoming.sessionId
+          return {
+            ...incoming,
+            controlProbe: incoming.controlProbe ?? (sameSession ? prev.controlProbe : undefined),
+            ptyProbe: incoming.ptyProbe ?? (sameSession ? prev.ptyProbe : undefined),
+            remoteHost: incoming.remoteHost ?? (sameSession ? prev.remoteHost : undefined),
+          }
+        })
         setProbing(false)
         return
       }
@@ -206,11 +247,14 @@ export default function ConnectionMenu({
     })
   }, [active, subscribe, onRefreshView, setWsRttMs])
 
-  // Refresh lightweight stats when opening the popover
+  // Refresh lightweight stats when opening the popover, and poll every 2s while open
   useEffect(() => {
-    if (open && sessionId && connectionStatus === 'connected') {
+    if (!open || !sessionId || connectionStatus !== 'connected') return
+    requestDiagnostics(false)
+    const timer = setInterval(() => {
       requestDiagnostics(false)
-    }
+    }, 2_000)
+    return () => clearInterval(timer)
   }, [open, sessionId, connectionStatus, requestDiagnostics])
 
   const triggerReconnect = useCallback((scope: TerminalReconnectScope) => {
@@ -248,14 +292,26 @@ export default function ConnectionMenu({
     ? diagnostics.ptyProbe
     : diagnostics?.controlProbe
 
+  const wsHealth = getWebSocketHealthSnapshot()
+
+  const verdict = useMemo(() => classifyBottleneck({
+    connectionStatus,
+    wsRttMs,
+    wsOverloads: wsHealth.overloads,
+    wsStalls: wsHealth.stalls,
+    diagnostics,
+    browser: browserPerf,
+  }), [connectionStatus, wsRttMs, wsHealth.overloads, wsHealth.stalls, diagnostics, browserPerf])
+
   const dotClass = useMemo(() => {
     if (connectionStatus === 'disconnected') return 'bg-red-400'
     if (connectionStatus !== 'connected') return 'bg-amber-400 animate-pulse'
+    if (verdict.severity === 'bad') return 'bg-red-400'
     const sev = probeSeverity(latestSshProbe)
     if (sev === 'bad') return 'bg-red-400'
-    if (sev === 'warn' || (wsRttMs !== null && wsRttMs >= 200)) return 'bg-amber-400'
+    if (verdict.severity === 'warn' || sev === 'warn' || (wsRttMs !== null && wsRttMs >= 200)) return 'bg-amber-400'
     return 'bg-emerald-400'
-  }, [connectionStatus, latestSshProbe, wsRttMs])
+  }, [connectionStatus, latestSshProbe, wsRttMs, verdict.severity])
 
   const chipLabel = useMemo(() => {
     if (connectionStatus !== 'connected') {
@@ -280,6 +336,21 @@ export default function ConnectionMenu({
     : 'top-full right-0 mt-1.5'
 
   const hostWindows = diagnostics?.hostWindows ?? []
+  const serverHealth = diagnostics?.server
+  const streamMetrics = diagnostics?.stream
+  const remoteHost = diagnostics?.remoteHost
+
+  const verdictBadgeClass = verdict.severity === 'bad'
+    ? 'border-red-500/40 bg-red-500/10 text-red-300'
+    : verdict.severity === 'warn'
+      ? 'border-amber-500/40 bg-amber-500/10 text-approval'
+      : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+
+  const verdictDotClass = verdict.severity === 'bad'
+    ? 'bg-red-400'
+    : verdict.severity === 'warn'
+      ? 'bg-amber-400'
+      : 'bg-emerald-400'
 
   return (
     <div ref={containerRef} className="relative flex shrink-0 items-center">
@@ -306,9 +377,9 @@ export default function ConnectionMenu({
           role="dialog"
           aria-label={t('Connection diagnostics')}
           data-testid="terminal-connection-popover"
-          className={`absolute ${popoverPosition} z-[80] w-80 max-w-[calc(100vw-16px)] rounded-lg border border-border bg-elevated p-3 text-xs text-primary shadow-xl`}
+          className={`absolute ${popoverPosition} z-[80] max-h-[82vh] w-[340px] max-w-[calc(100vw-16px)] overflow-y-auto rounded-lg border border-border bg-elevated p-3 text-xs text-primary shadow-xl`}
         >
-          <div className="mb-2.5 flex items-center justify-between gap-2">
+          <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <span aria-hidden className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`} />
               <span className="truncate font-medium text-primary">
@@ -330,7 +401,24 @@ export default function ConnectionMenu({
             </button>
           </div>
 
-          {/* Metrics */}
+          {/* Auto bottleneck diagnosis banner */}
+          <div
+            data-testid="connection-bottleneck-verdict"
+            data-bottleneck-layer={verdict.layer}
+            className={`mb-2 rounded-md border px-2.5 py-1.5 text-[11px] ${verdictBadgeClass}`}
+          >
+            <div className="flex items-center gap-1.5 font-medium">
+              <span aria-hidden className={`h-1.5 w-1.5 shrink-0 rounded-full ${verdictDotClass}`} />
+              <span>{translateVerdictTitle(verdict.title, t)}</span>
+            </div>
+            {verdict.detail && (
+              <div className="mt-0.5 pl-3 font-mono text-[10px] opacity-90">
+                {verdict.detail}
+              </div>
+            )}
+          </div>
+
+          {/* 1. Connection & Stream */}
           <div className="space-y-1.5 rounded-md border border-border bg-surface p-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-secondary">{t('Browser ↔ Server')}</span>
@@ -340,6 +428,25 @@ export default function ConnectionMenu({
                   : wsRttMs !== null ? `${wsRttMs} ms` : '—'}
               </span>
             </div>
+
+            {streamMetrics && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-secondary">{t('Stream backlog')}</span>
+                <span className="font-mono tabular-nums text-primary" data-testid="diag-stream-backlog">
+                  {formatBytes(streamMetrics.unackedBytes)} / {formatBytes(streamMetrics.maxUnackedBytes)}
+                </span>
+              </div>
+            )}
+
+            {(wsHealth.overloads > 0 || wsHealth.stalls > 0 || wsHealth.bufferedAmount > 0) && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-secondary">{t('WS overloads / stalls')}</span>
+                <span className="font-mono tabular-nums text-approval" data-testid="diag-ws-health">
+                  {wsHealth.overloads} / {wsHealth.stalls}
+                  {wsHealth.bufferedAmount > 0 ? ` · ${formatBytes(wsHealth.bufferedAmount)}` : ''}
+                </span>
+              </div>
+            )}
 
             {isRemote && (
               <>
@@ -372,9 +479,139 @@ export default function ConnectionMenu({
             )}
           </div>
 
+          {/* 2. Browser & Render */}
+          <div
+            data-testid="diag-browser-section"
+            className="mt-2 space-y-1 rounded-md border border-border/80 bg-surface p-2.5 text-[11px]"
+          >
+            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+              {t('Browser & Render')}
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-secondary">{t('Frame rate')}</span>
+              <span className="font-mono tabular-nums text-primary" data-testid="diag-browser-fps">
+                {browserPerf.fps !== null ? `${browserPerf.fps} fps` : '—'}
+                {browserPerf.maxFrameGapMs !== null ? ` · max ${browserPerf.maxFrameGapMs}ms` : ''}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-secondary">{t('Main-thread stalls (30s)')}</span>
+              <span
+                className={`font-mono tabular-nums ${browserPerf.maxLongTaskMs30s >= 300 ? 'text-approval' : 'text-primary'}`}
+                data-testid="diag-browser-longtasks"
+              >
+                {browserPerf.longTaskCount30s > 0
+                  ? `${browserPerf.longTaskCount30s}× (max ${browserPerf.maxLongTaskMs30s}ms)`
+                  : '0'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-secondary">{t('Renderer')}</span>
+              <span className="font-mono tabular-nums text-primary" data-testid="diag-browser-renderer">
+                {browserPerf.terminal.renderer === 'webgl'
+                  ? 'WebGL'
+                  : browserPerf.terminal.renderer === 'dom'
+                    ? 'DOM'
+                    : '—'}
+                {browserPerf.terminal.cols && browserPerf.terminal.rows
+                  ? ` · ${browserPerf.terminal.cols}×${browserPerf.terminal.rows}`
+                  : ''}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-secondary">{t('xterm write')}</span>
+              <span className="font-mono tabular-nums text-primary" data-testid="diag-xterm-write">
+                {browserPerf.terminal.lastWriteLatencyMs}ms (max {browserPerf.terminal.maxWriteLatencyMs30s}ms) · {formatRate(browserPerf.terminal.rxBytesPerSec)}
+              </span>
+            </div>
+            {browserPerf.jsHeapUsedBytes !== null && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-secondary">{t('JS heap')}</span>
+                <span className="font-mono tabular-nums text-primary" data-testid="diag-browser-heap">
+                  {formatBytes(browserPerf.jsHeapUsedBytes)}
+                  {browserPerf.jsHeapLimitBytes ? ` / ${formatBytes(browserPerf.jsHeapLimitBytes)}` : ''}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* 3. Hub Server Health */}
+          {serverHealth && (
+            <div
+              data-testid="diag-server-section"
+              className="mt-2 space-y-1 rounded-md border border-border/80 bg-surface p-2.5 text-[11px]"
+            >
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+                {t('Server (Hub)')}
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-secondary">{t('Event-loop lag')}</span>
+                <span
+                  className={`font-mono tabular-nums ${serverHealth.maxEventLoopLagMs >= 120 ? 'text-approval' : 'text-primary'}`}
+                  data-testid="diag-server-lag"
+                >
+                  {serverHealth.eventLoopLagMs}ms (max {serverHealth.maxEventLoopLagMs}ms)
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-secondary">{t('Server CPU / RAM')}</span>
+                <span className="font-mono tabular-nums text-primary" data-testid="diag-server-resources">
+                  {serverHealth.cpuPercent !== null ? `${serverHealth.cpuPercent}%` : '—'} · {formatBytes(serverHealth.rssBytes)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-secondary">{t('SQLite / Proxies')}</span>
+                <span className="font-mono tabular-nums text-primary" data-testid="diag-server-sqlite">
+                  {serverHealth.sqliteProbeMs !== null ? `${serverHealth.sqliteProbeMs}ms` : '—'} · {serverHealth.activeRemoteProxies} SSH
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* 4. Remote Host Health (populated on Test latency) */}
+          {isRemote && remoteHost && (
+            <div
+              data-testid="diag-remote-host-section"
+              className="mt-2 space-y-1 rounded-md border border-border/80 bg-surface p-2.5 text-[11px]"
+            >
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
+                {t('Remote Host')}
+              </div>
+              {remoteHost.ok ? (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-secondary">{t('Load / CPU')}</span>
+                    <span className="font-mono tabular-nums text-primary" data-testid="diag-remote-load">
+                      {remoteHost.load1 !== null ? remoteHost.load1.toFixed(2) : '—'}
+                      {remoteHost.cpuCores !== null ? ` / ${remoteHost.cpuCores}c` : ''}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-secondary">{t('Memory / Disk')}</span>
+                    <span className="font-mono tabular-nums text-primary" data-testid="diag-remote-memdisk">
+                      {remoteHost.memUsedPct !== null ? `${remoteHost.memUsedPct}%` : '—'} · {remoteHost.diskUsedPct !== null ? `${remoteHost.diskUsedPct}%` : '—'}
+                    </span>
+                  </div>
+                  {remoteHost.tmuxHistoryLines !== null && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-secondary">{t('tmux scrollback')}</span>
+                      <span className="font-mono tabular-nums text-primary" data-testid="diag-remote-tmux">
+                        {remoteHost.tmuxHistoryLines}
+                        {remoteHost.tmuxHistoryLimit !== null ? ` / ${remoteHost.tmuxHistoryLimit}` : ''}
+                        {remoteHost.paneCols && remoteHost.paneRows ? ` (${remoteHost.paneCols}×${remoteHost.paneRows})` : ''}
+                      </span>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="text-approval">{remoteHost.error ?? t('Failed')}</div>
+              )}
+            </div>
+          )}
+
           {/* Per-window traffic breakdown for remote host */}
           {isRemote && hostWindows.length > 0 && (
-            <div className="mt-2 max-h-28 space-y-1 overflow-y-auto rounded-md border border-border/70 bg-surface/60 px-2.5 py-1.5">
+            <div className="mt-2 max-h-24 space-y-1 overflow-y-auto rounded-md border border-border/70 bg-surface/60 px-2.5 py-1.5">
               {hostWindows.map((win) => {
                 const matched = sessionMap.get(win.sessionId)
                 const label = matched
@@ -399,19 +636,19 @@ export default function ConnectionMenu({
           )}
 
           {actionMessage && (
-            <p className="mt-2 text-[11px] text-secondary" role="status">
+            <div className="mt-2 rounded bg-surface px-2 py-1 text-[11px] text-secondary">
               {actionMessage}
-            </p>
+            </div>
           )}
 
-          {/* Actions */}
-          <div className="mt-2.5 flex flex-col gap-1.5">
-            {session && (
+          {/* Layered actions */}
+          <div className="mt-2.5 space-y-1.5">
+            {isRemote && (
               <button
                 type="button"
                 data-testid="connection-test-latency"
                 disabled={connectionStatus !== 'connected' || probing || reconnecting !== null}
-                onClick={() => requestDiagnostics(isRemote)}
+                onClick={() => requestDiagnostics(true)}
                 className="flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-border bg-surface px-2.5 font-medium text-primary transition-colors hover:bg-hover disabled:opacity-50"
               >
                 {probing ? (

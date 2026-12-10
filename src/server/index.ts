@@ -133,6 +133,7 @@ import {
 } from './validators'
 import { RemoteSessionPoller, buildRemoteSessionId, isEmptyRemoteTmux } from './remoteSessions'
 import { isRemoteSshMultiplexEnabled, probeRemoteSshChannel, remoteSshOptions, resetRemoteSshControlMaster } from './sshOptions'
+import { probeRemoteHostHealth, ServerHealthMonitor } from './serverHealth'
 import { normalizePaneStartCommand } from './agentDetection'
 import { generateSessionName } from './nameGenerator'
 import { shellQuote } from './shellQuote'
@@ -4257,6 +4258,32 @@ function resolveCopyModeTarget(
   return session.tmuxWindow
 }
 
+const mainHealthMonitor = new ServerHealthMonitor()
+mainHealthMonitor.start()
+
+function measureSqliteProbeMs(): number | null {
+  try {
+    const start = performance.now()
+    db.getAppSetting('__health_probe__')
+    return Math.round((performance.now() - start) * 100) / 100
+  } catch {
+    return null
+  }
+}
+
+const mainHealthPushTimer = setInterval(() => {
+  if (!terminalRelay) return
+  terminalRelay.post({
+    type: 'main-health',
+    health: {
+      eventLoopLagMs: mainHealthMonitor.getLastLagMs(),
+      maxEventLoopLagMs: mainHealthMonitor.getMaxLagMs(),
+      sqliteProbeMs: measureSqliteProbeMs(),
+    },
+  })
+}, 5_000)
+mainHealthPushTimer.unref?.()
+
 async function handleDiagnosticsRequest(
   sessionId: string,
   requestId: number,
@@ -4265,27 +4292,43 @@ async function handleDiagnosticsRequest(
   ws: ServerWebSocket<WSData>,
 ) {
   if (!isValidSessionId(sessionId) || !Number.isSafeInteger(requestId)) return
+  const serverHealth = mainHealthMonitor.snapshot({
+    sqliteProbeMs: measureSqliteProbeMs(),
+  })
+  const stream = {
+    unackedBytes: 0,
+    maxUnackedBytes: 1024 * 1024,
+    wsBufferedBytes: typeof ws.getBufferedAmount === 'function' ? ws.getBufferedAmount() : 0,
+  }
   const session = registry.get(sessionId)
   if (!session || !session.remote || !session.host) {
     send(ws, {
       type: 'terminal-diagnostics',
       requestId,
-      diagnostics: { sessionId, remote: false, measuredAt: Date.now() },
+      diagnostics: { sessionId, remote: false, server: serverHealth, stream, measuredAt: Date.now() },
     })
     return
   }
   const host = session.host
+  const [controlProbe, ptyProbe, remoteHost] = probe
+    ? await Promise.all([
+        probeRemoteSshChannel(host, 'control'),
+        probeRemoteSshChannel(host, 'pty'),
+        probeRemoteHostHealth(host, session.tmuxWindow),
+      ])
+    : [undefined, undefined, undefined]
   const diagnostics = {
     sessionId,
     remote: true,
     host,
     ptyMultiplex: isRemoteSshMultiplexEnabled('pty'),
     canResetHost,
+    server: serverHealth,
+    stream,
     measuredAt: Date.now(),
-    ...(probe ? {
-      controlProbe: await probeRemoteSshChannel(host, 'control'),
-      ptyProbe: await probeRemoteSshChannel(host, 'pty'),
-    } : {}),
+    ...(controlProbe ? { controlProbe } : {}),
+    ...(ptyProbe ? { ptyProbe } : {}),
+    ...(remoteHost ? { remoteHost } : {}),
   }
   send(ws, { type: 'terminal-diagnostics', requestId, diagnostics })
 }

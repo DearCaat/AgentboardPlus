@@ -11,6 +11,11 @@ import { SerializeAddon } from '@xterm/addon-serialize'
 import { ProgressAddon } from '@xterm/addon-progress'
 import type { AgentType, ClipboardOfferSource, SendClientMessage, ServerMessageWithDiagnostics, SubscribeServerMessage } from '@shared/types'
 import { clientLog } from '../utils/clientLog'
+import {
+  recordTerminalDimensions,
+  recordTerminalRenderer,
+  recordTerminalWriteComplete,
+} from '../utils/terminalPerfMetrics'
 import type { ConnectionStatus } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { copyText } from '../utils/copyText'
@@ -610,9 +615,16 @@ export function useTerminal({
     if (!operation) return
     const current = operation
     parserActiveRef.current = current
+    const writeStartedAt = performance.now()
     if (current.reset) current.terminal.reset()
     current.terminal.write(current.data, () => {
       if (parserActiveRef.current !== current) return
+      recordTerminalWriteComplete(
+        current.data.length,
+        performance.now() - writeStartedAt,
+        parserQueueRef.current.length,
+      )
+      recordTerminalDimensions(current.terminal.cols, current.terminal.rows)
       parserActiveRef.current = null
       if (current.generation === parserGenerationRef.current &&
         current.terminal === terminalRef.current) current.done?.()
@@ -799,6 +811,7 @@ export function useTerminal({
             clientLog('webgl_context_loss', { sessionId }, 'info')
             try { webglAddon.dispose() } catch { /* ignore */ }
             webglAddonRef.current = null
+            recordTerminalRenderer('dom')
           })
           terminal.loadAddon(webglAddon)
           webglAddonRef.current = webglAddon
@@ -806,8 +819,10 @@ export function useTerminal({
           // WebGL addon is optional
         }
       }
+      recordTerminalRenderer(webglAddonRef.current ? 'webgl' : 'dom')
 
       terminal.open(container)
+      recordTerminalDimensions(terminal.cols, terminal.rows)
       const textarea = terminal.textarea
       if (textarea) {
         textarea.setAttribute('writingsuggestions', 'false')
@@ -1524,6 +1539,7 @@ export function useTerminal({
           webglAddon.onContextLoss(() => {
             try { webglAddon.dispose() } catch { /* ignore */ }
             webglAddonRef.current = null
+            recordTerminalRenderer('dom')
           })
           terminal.loadAddon(webglAddon)
           webglAddonRef.current = webglAddon
@@ -1531,6 +1547,7 @@ export function useTerminal({
           // WebGL addon is optional
         }
       }
+      recordTerminalRenderer(webglAddonRef.current ? 'webgl' : 'dom')
     } else {
       // Disable WebGL - dispose addon to fall back to canvas
       if (webglAddonRef.current) {
@@ -1541,6 +1558,7 @@ export function useTerminal({
         }
         webglAddonRef.current = null
       }
+      recordTerminalRenderer('dom')
     }
   }, [useWebGL])
 

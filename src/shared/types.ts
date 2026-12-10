@@ -152,6 +152,37 @@ export interface RemoteWindowDiagnostic {
   idleMs: number | null
 }
 
+export interface ServerHealthSnapshot {
+  eventLoopLagMs: number
+  maxEventLoopLagMs: number
+  cpuPercent: number | null
+  rssBytes: number
+  heapUsedBytes: number
+  activeRemoteProxies: number
+  sqliteProbeMs: number | null
+  uptimeSec: number
+}
+
+export interface TerminalStreamMetrics {
+  unackedBytes: number
+  maxUnackedBytes: number
+  wsBufferedBytes: number
+}
+
+export interface RemoteHostHealthSnapshot {
+  ok: boolean
+  probeMs: number
+  load1: number | null
+  cpuCores: number | null
+  memUsedPct: number | null
+  diskUsedPct: number | null
+  tmuxHistoryLines: number | null
+  tmuxHistoryLimit: number | null
+  paneCols: number | null
+  paneRows: number | null
+  error?: string
+}
+
 export interface TerminalDiagnostics {
   sessionId: string
   remote: boolean
@@ -167,6 +198,9 @@ export interface TerminalDiagnostics {
   canResetHost?: boolean
   controlProbe?: RemoteChannelProbe
   ptyProbe?: RemoteChannelProbe
+  server?: ServerHealthSnapshot
+  stream?: TerminalStreamMetrics
+  remoteHost?: RemoteHostHealthSnapshot
   measuredAt: number
 }
 

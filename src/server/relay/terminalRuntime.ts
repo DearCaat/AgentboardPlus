@@ -126,6 +126,7 @@ export class TerminalRuntime {
       return {
         sessionId,
         remote: false,
+        ...(this.options.getServerHealth ? { server: this.options.getServerHealth() } : {}),
         measuredAt: Date.now(),
       }
     }
@@ -166,17 +167,23 @@ export class TerminalRuntime {
       hostOutputBytesPerSec,
       hostWindows,
       canResetHost: opts.canResetHost === true,
+      ...(this.options.getServerHealth ? { server: this.options.getServerHealth() } : {}),
       measuredAt: Date.now(),
     }
 
     if (opts.probe) {
       const probeFn = this.options.probeSsh ?? ((targetHost, channel) => probeRemoteSshChannel(targetHost, channel))
-      const [controlProbe, ptyProbe] = await Promise.all([
+      const hostHealthPromise = this.options.probeHostHealth
+        ? this.options.probeHostHealth(host, session.tmuxWindow)
+        : Promise.resolve(undefined)
+      const [controlProbe, ptyProbe, remoteHost] = await Promise.all([
         probeFn(host, 'control'),
         probeFn(host, 'pty'),
+        hostHealthPromise,
       ])
       result.controlProbe = controlProbe
       result.ptyProbe = ptyProbe
+      if (remoteHost) result.remoteHost = remoteHost
       result.measuredAt = Date.now()
     }
 

@@ -597,6 +597,14 @@ export class WebSocketManager {
     return this.connectionEpoch
   }
 
+  getHealthSnapshot() {
+    return {
+      bufferedAmount: this.ws ? this.ws.bufferedAmount : 0,
+      stalls: this.stallCount,
+      overloads: this.overloadFailures,
+    }
+  }
+
   // ── Private ──────────────────────────────────────────────
 
   private onVisibilityChange = () => {
@@ -1021,6 +1029,14 @@ export class WebSocketManager {
 }
 
 const manager = new WebSocketManager()
+
+export function getWebSocketHealthSnapshot(): {
+  bufferedAmount: number
+  stalls: number
+  overloads: number
+} {
+  return manager.getHealthSnapshot()
+}
 
 export function useWebSocket() {
   const setConnectionState = useSessionStore(

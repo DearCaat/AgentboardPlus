@@ -11,7 +11,8 @@ import type { TerminalRuntimeOptions } from './terminalRuntimeTypes'
 /** Bounded observers survive transport replacement; agent panes never belong to a lease. */
 import type { ServerWebSocket } from 'bun'
 import type { ClientMessage } from '../../shared/types'
-import { workerEnvironment, type TerminalSession, type RelayToTerminal, type TerminalToRelay } from './protocol'
+import { workerEnvironment, type MainThreadHealth, type TerminalSession, type RelayToTerminal, type TerminalToRelay } from './protocol'
+import { ServerHealthMonitor } from '../serverHealth'
 
 export interface RelaySocketData {
   catalogVersion?: number | null
@@ -68,17 +69,30 @@ export class TerminalLeases {
   private idleWorkers: Worker[] = []
 
   private readonly remoteRuntime: TerminalRuntime
+  private readonly healthMonitor = new ServerHealthMonitor()
+  private mainHealth: MainThreadHealth | null = null
 
   constructor(private notify: (message: { type: 'submit'; sessionId: string } | { type: 'group-created' } | { type: 'lease-created' | 'lease-removed'; id: string } | { type: 'fatal'; error: string }) => void,
-    remoteOptions: Pick<TerminalRuntimeOptions, 'createProxy' | 'capture' | 'remoteIdleTtlMs' | 'remoteLimit' | 'probeSsh' | 'resetHostSsh'> = {},
+    remoteOptions: Pick<TerminalRuntimeOptions, 'createProxy' | 'capture' | 'remoteIdleTtlMs' | 'remoteLimit' | 'probeSsh' | 'probeHostHealth' | 'getServerHealth' | 'resetHostSsh'> = {},
   ) {
     this.timer.unref?.()
+    this.healthMonitor.start()
     const spawn = serializedPtySpawn(new Int32Array(this.ptySpawnLock))
     this.remoteRuntime = new TerminalRuntime({
       getSession: id => this.sessions.find(session => session.id === id),
       createProxy: options => new SshTerminalProxy({ ...options, spawn }),
+      getServerHealth: () => this.healthMonitor.snapshot({
+        activeRemoteProxies: this.remoteRuntime.getRemotePoolSize(),
+        sqliteProbeMs: this.mainHealth?.sqliteProbeMs ?? null,
+        mainEventLoopLagMs: this.mainHealth?.eventLoopLagMs ?? 0,
+        maxMainEventLoopLagMs: this.mainHealth?.maxEventLoopLagMs ?? 0,
+      }),
       ...remoteOptions,
     })
+  }
+
+  updateMainHealth(health: MainThreadHealth) {
+    this.mainHealth = health
   }
 
   update(sessions: TerminalSession[], colors: boolean) {
@@ -131,7 +145,14 @@ export class TerminalLeases {
         this.send(ws, JSON.stringify({
           type: 'terminal-diagnostics',
           requestId: message.requestId,
-          diagnostics,
+          diagnostics: {
+            ...diagnostics,
+            stream: {
+              unackedBytes: ws.data.outstandingBytes,
+              maxUnackedBytes: MAX_OUTPUT_BYTES,
+              wsBufferedBytes: ws.getBufferedAmount(),
+            },
+          },
         }))
       }).catch(error => {
         logger.warn('terminal_diagnostics_failed', { sessionId: message.sessionId, error: String(error) })
@@ -439,6 +460,7 @@ export class TerminalLeases {
 
   async shutdown() {
     clearInterval(this.timer)
+    this.healthMonitor.stop()
     for (const lease of this.leases.values()) this.retire(lease)
     await Promise.allSettled([...this.retiring, this.remoteRuntime.shutdown()])
     await this.paneOutput.shutdown()
