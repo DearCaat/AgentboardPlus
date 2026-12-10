@@ -141,7 +141,9 @@ describe('syncDevinSessions full rewrite', () => {
     const body = 'x'.repeat(8 * 1024)
     const db = createDevinDb()
     addSession(db, 's1', '/p', 'Large')
-    for (let i = 0; i < 300; i++) addMessage(db, 's1', 'assistant', `${i}:${body}`)
+    db.transaction(() => {
+      for (let i = 0; i < 300; i++) addMessage(db, 's1', 'assistant', `${i}:${body}`)
+    })()
     db.close()
     expect(syncDevinSessions(paths.outDir)?.rewritten).toBe(1)
     const s1Path = path.join(paths.outDir, 's1.jsonl')

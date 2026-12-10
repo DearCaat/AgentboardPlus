@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 import re
+import shlex
 import signal
 import sqlite3
 import stat
@@ -46,6 +47,96 @@ def processes():
         snapshot[pid] = (parent, " ".join(fields[2:7]), os.path.basename(fields[7]))
         children[parent].append(pid)
     return snapshot, children
+
+_BOOL_FLAGS = {
+    "claude": {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"},
+    "claude-rp": {"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"},
+    "antigravity": {"--dangerously-skip-permissions", "--sandbox", "--remote-control", "--remote-agent"},
+    "codex": {"--yolo", "--dangerously-bypass-approvals-and-sandbox", "--full-auto"},
+}
+_VAL_FLAGS = {
+    "claude": {"--permission-mode", "--model", "--effort", "--agent", "--add-dir"},
+    "claude-rp": {"--permission-mode", "--model", "--effort", "--agent", "--add-dir"},
+    "antigravity": {"--mode", "--model", "--effort", "--agent", "--project", "--add-dir"},
+    "codex": {"--model", "-m", "--ask-for-approval", "-a", "--sandbox", "-s", "--profile", "-p"},
+}
+_CODEX_SAFE_CONFIG_PREFIXES = ("model_reasoning_effort=", "approval_policy=", "sandbox_mode=", "model=")
+
+def read_argv_map(pids):
+    argv_map = {}
+    if not pids:
+        return argv_map
+    if linux:
+        for pid in pids:
+            try:
+                raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+                parts = [os.fsdecode(part) for part in raw.split(b"\0") if part]
+                if parts:
+                    argv_map[pid] = parts
+            except OSError:
+                continue
+        return argv_map
+    try:
+        rows = subprocess.check_output(
+            ["ps", "-ww", "-o", "pid=,args=", "-p", ",".join(str(p) for p in sorted(pids))],
+            env={**os.environ, "LC_ALL": "C"},
+            text=True, errors="replace", timeout=1,
+        )
+        for row in rows.splitlines():
+            row = row.strip()
+            if not row:
+                continue
+            fields = row.split(None, 1)
+            if len(fields) != 2 or not fields[0].isdigit():
+                continue
+            try:
+                argv_map[int(fields[0])] = shlex.split(fields[1])
+            except ValueError:
+                argv_map[int(fields[0])] = fields[1].split()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return argv_map
+
+def extract_launch_flags(agent_type, argv):
+    if not argv or len(argv) < 2:
+        return []
+    bool_flags = _BOOL_FLAGS.get(agent_type, set())
+    val_flags = _VAL_FLAGS.get(agent_type, set())
+    out = []
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            break
+        if tok in bool_flags:
+            if tok not in out:
+                out.append(tok)
+            i += 1
+            continue
+        if tok in val_flags:
+            if i + 1 < len(argv) and argv[i + 1] and not argv[i + 1].startswith("-"):
+                val = argv[i + 1]
+                if len(val) <= 256:
+                    out.extend([tok, val])
+                i += 2
+                continue
+            i += 1
+            continue
+        if agent_type == "codex" and tok in ("-c", "--config"):
+            if i + 1 < len(argv) and argv[i + 1].startswith(_CODEX_SAFE_CONFIG_PREFIXES) and len(argv[i + 1]) <= 256:
+                out.extend(["-c", argv[i + 1]])
+                i += 2
+                continue
+            i += 1
+            continue
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            if k in val_flags and v and len(v) <= 256:
+                out.extend([k, v])
+            elif agent_type == "codex" and k in ("-c", "--config") and v.startswith(_CODEX_SAFE_CONFIG_PREFIXES) and len(v) <= 256:
+                out.extend(["-c", v])
+        i += 1
+    return out[:24]
 
 def latest_response(config, cwd, session_id):
     if not isinstance(cwd, str) or not cwd.startswith("/"):
@@ -340,8 +431,7 @@ for pane, item in identities.items():
     if len(owners[item["sessionId"]]) > 1:
         item["sessionId"] = None
         item["lastResponseAt"] = None
-result = {pane: {"sessionId": item["sessionId"], "lastResponseAt": item["lastResponseAt"]}
-          for pane, item in identities.items()}
+codex_roots = {}
 for pane, session_id in codex_panes.items():
     if pane not in panes or not isinstance(session_id, str) or not uuid.fullmatch(session_id):
         continue
@@ -362,7 +452,7 @@ for pane, session_id in codex_panes.items():
         else:
             pending.extend(before[1].get(pid, ()))
     if len(roots) == 1:
-        result[pane] = {"sessionId": session_id, "lastResponseAt": codex_response(roots[0], session_id)}
+        codex_roots[pane] = (roots[0], session_id)
 agy_identities = {}
 for pane, (pane_pid, pid, home) in selected_agy.items():
     if (before[0][pane_pid] == after[0].get(pane_pid)
@@ -383,6 +473,26 @@ agy_owners = defaultdict(set)
 for item in agy_identities.values():
     if item["sessionId"]:
         agy_owners[item["sessionId"]].add(item["pid"])
+all_pids = (
+    {item["pid"] for item in identities.values()}
+    | {pid for pid, _ in codex_roots.values()}
+    | {item["pid"] for item in agy_identities.values()}
+)
+argv_map = read_argv_map(all_pids)
+result = {
+    pane: {
+        "sessionId": item["sessionId"],
+        "lastResponseAt": item["lastResponseAt"],
+        "launchFlags": extract_launch_flags("claude", argv_map.get(item["pid"])),
+    }
+    for pane, item in identities.items()
+}
+for pane, (pid, session_id) in codex_roots.items():
+    result[pane] = {
+        "sessionId": session_id,
+        "lastResponseAt": codex_response(pid, session_id),
+        "launchFlags": extract_launch_flags("codex", argv_map.get(pid)),
+    }
 for pane, item in agy_identities.items():
     if item["sessionId"] and len(agy_owners[item["sessionId"]]) > 1:
         item["sessionId"] = None
@@ -391,6 +501,7 @@ for pane, item in agy_identities.items():
         "agentType": "antigravity",
         "sessionId": item["sessionId"],
         "lastResponseAt": item["lastResponseAt"],
+        "launchFlags": extract_launch_flags("antigravity", argv_map.get(item["pid"])),
     }
 print(json.dumps(result))
 `
@@ -428,16 +539,23 @@ export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<st
         (session.agentType && !remoteHarnessTypes.has(session.agentType))) continue
     const entry = identities[pane]
     if (entry !== null && typeof entry !== 'object') continue
-    const { agentType, sessionId, lastResponseAt } = (entry ?? {}) as {
+    const { agentType, sessionId, lastResponseAt, launchFlags } = (entry ?? {}) as {
       agentType?: unknown
       sessionId?: unknown
       lastResponseAt?: unknown
+      launchFlags?: unknown
     }
     const detectedType = typeof agentType === 'string' && remoteHarnessTypes.has(agentType as NonNullable<Session['agentType']>)
       ? agentType as NonNullable<Session['agentType']>
       : undefined
     if (detectedType && session.agentType && session.agentType !== detectedType) continue
     session.agentType ??= detectedType ?? 'claude'
+    if (Array.isArray(launchFlags)) {
+      const cleaned = launchFlags
+        .filter((token): token is string => typeof token === 'string' && token.length > 0 && token.length <= 256 && !token.includes("\0") && !/[\r\n]/.test(token))
+        .slice(0, 24)
+      session.harnessLaunchFlags = cleaned
+    }
     if (session.agentType === 'codex' && session.agentSessionId !== sessionId) continue
     if (typeof sessionId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId)) continue
     const changed = session.agentSessionId !== sessionId

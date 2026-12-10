@@ -145,7 +145,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(claudeBuilt).toEqual({
-      command: "claude --dangerously-skip-permissions --model sonnet --resume 11111111-1111-1111-1111-111111111111",
+      command: `claude --dangerously-skip-permissions --model sonnet --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
       isResume: true,
     })
 
@@ -161,7 +161,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(codexBuilt).toEqual({
-      command: "codex --yolo resume 22222222-2222-2222-2222-222222222222",
+      command: `codex --yolo resume 22222222-2222-2222-2222-222222222222; ${FALLBACK_SHELL}`,
       isResume: true,
     })
 
@@ -177,7 +177,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(agyBuilt).toEqual({
-      command: "agy --sandbox --conversation 33333333-3333-3333-3333-333333333333",
+      command: `agy --sandbox --conversation 33333333-3333-3333-3333-333333333333; ${FALLBACK_SHELL}`,
       isResume: true,
     })
   })
@@ -196,7 +196,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
         BASE_TMUX,
       )
       expect(built).toEqual({
-        command: "claude --resume 11111111-1111-1111-1111-111111111111",
+        command: `claude --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
         isResume: true,
       })
     }
@@ -252,6 +252,112 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(noId).toEqual({ command: FALLBACK_SHELL, isResume: false })
+  })
+
+  test('restores YOLO and permission flags from harnessLaunchFlags even when command is fallback shell', () => {
+    const agyBuilt = buildRemoteResumeCommand(
+      {
+        agentType: 'antigravity',
+        agentSessionId: '33333333-3333-3333-3333-333333333333',
+        command: FALLBACK_SHELL,
+        harnessLaunchFlags: ['--dangerously-skip-permissions'],
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(agyBuilt).toEqual({
+      command: `agy --dangerously-skip-permissions --conversation 33333333-3333-3333-3333-333333333333; ${FALLBACK_SHELL}`,
+      isResume: true,
+    })
+
+    const claudeBuilt = buildRemoteResumeCommand(
+      {
+        agentType: 'claude',
+        agentSessionId: '11111111-1111-1111-1111-111111111111',
+        command: FALLBACK_SHELL,
+        harnessLaunchFlags: ['--dangerously-skip-permissions'],
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(claudeBuilt).toEqual({
+      command: `claude --dangerously-skip-permissions --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
+      isResume: true,
+    })
+
+    const codexBuilt = buildRemoteResumeCommand(
+      {
+        agentType: 'codex',
+        agentSessionId: '22222222-2222-2222-2222-222222222222',
+        command: FALLBACK_SHELL,
+        harnessLaunchFlags: ['--dangerously-bypass-approvals-and-sandbox'],
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(codexBuilt).toEqual({
+      command: `codex --dangerously-bypass-approvals-and-sandbox resume 22222222-2222-2222-2222-222222222222; ${FALLBACK_SHELL}`,
+      isResume: true,
+    })
+  })
+
+  test('strips trailing fallback shell from previous resume command without duplicating exec or polluting flags', () => {
+    const claudeRebuilt = buildRemoteResumeCommand(
+      {
+        agentType: 'claude',
+        agentSessionId: '11111111-1111-1111-1111-111111111111',
+        command: `claude --dangerously-skip-permissions --resume 00000000-0000-0000-0000-000000000000; ${FALLBACK_SHELL}`,
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(claudeRebuilt).toEqual({
+      command: `claude --dangerously-skip-permissions --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
+      isResume: true,
+    })
+
+    const agyRebuilt = buildRemoteResumeCommand(
+      {
+        agentType: 'antigravity',
+        agentSessionId: '33333333-3333-3333-3333-333333333333',
+        command: `agy --dangerously-skip-permissions -r 00000000-0000-0000-0000-000000000000; ${FALLBACK_SHELL}`,
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(agyRebuilt).toEqual({
+      command: `agy --dangerously-skip-permissions --conversation 33333333-3333-3333-3333-333333333333; ${FALLBACK_SHELL}`,
+      isResume: true,
+    })
+  })
+
+  test('shell-quotes flag values containing spaces in harnessLaunchFlags', () => {
+    const built = buildRemoteResumeCommand(
+      {
+        agentType: 'claude',
+        agentSessionId: '11111111-1111-1111-1111-111111111111',
+        command: FALLBACK_SHELL,
+        harnessLaunchFlags: ['--add-dir', '/path/with space'],
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(built).toEqual({
+      command: `claude --add-dir '/path/with space' --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
+      isResume: true,
+    })
   })
 })
 
@@ -630,6 +736,69 @@ describe('reconcileRetainedRecords', () => {
     expect(result.records[0]?.status).toBe('resuming')
     expect(result.toAutoResume.map((r) => r.agentSessionId)).toEqual([convA])
   })
+
+  test('persists harnessLaunchFlags from live sessions, preserves on undefined, and detects changes to []', () => {
+    const liveWithFlags = makeRemoteSession({
+      id: 'remote:host-a:work:@1',
+      host: 'host-a',
+      harnessLaunchFlags: ['--dangerously-skip-permissions'],
+    })
+
+    const initial = reconcileRetainedRecords({
+      existing: [],
+      workspaceMembership: new Map([['ws-1', new Set([liveWithFlags.id])]]),
+      liveSessions: [liveWithFlags],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 240_000,
+    })
+    expect(initial.changed).toBe(true)
+    expect(initial.records[0]?.harnessLaunchFlags).toEqual(['--dangerously-skip-permissions'])
+
+    const liveUndefinedFlags = makeRemoteSession({
+      id: 'remote:host-a:work:@1',
+      host: 'host-a',
+      harnessLaunchFlags: undefined,
+    })
+    const preserved = reconcileRetainedRecords({
+      existing: initial.records,
+      workspaceMembership: new Map([['ws-1', new Set([liveWithFlags.id])]]),
+      liveSessions: [liveUndefinedFlags],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 245_000,
+    })
+    expect(preserved.changed).toBe(false)
+    expect(preserved.records[0]?.harnessLaunchFlags).toEqual(['--dangerously-skip-permissions'])
+
+    const liveClearedFlags = makeRemoteSession({
+      id: 'remote:host-a:work:@1',
+      host: 'host-a',
+      harnessLaunchFlags: [],
+    })
+    const cleared = reconcileRetainedRecords({
+      existing: preserved.records,
+      workspaceMembership: new Map([['ws-1', new Set([liveWithFlags.id])]]),
+      liveSessions: [liveClearedFlags],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 250_000,
+    })
+    expect(cleared.changed).toBe(true)
+    expect(cleared.records[0]?.harnessLaunchFlags).toEqual([])
+  })
 })
 
 describe('parkDisplacedRetainedId', () => {
@@ -668,5 +837,44 @@ describe('parseRetainedRemoteRecords & retainedKey', () => {
     expect(parsed).toHaveLength(1)
     expect(parsed[0]?.status).toBe('offline')
     expect(parsed[0]?.autoResumeAttempts).toBe(2)
+  })
+
+  test('parses and filters harnessLaunchFlags in retained records', () => {
+    const valid256 = 'a'.repeat(256)
+    const tooLong = 'b'.repeat(257)
+    const manyFlags = Array.from({ length: 26 }, (_, i) => `flag-${i}`)
+
+    const raw = JSON.stringify([
+      {
+        sessionId: 'remote:host-a:work:@1',
+        workspaceId: 'ws-1',
+        host: 'host-a',
+        tmuxName: 'work',
+        windowName: 'work',
+        tmuxWindow: 'work:@1',
+        projectPath: '/srv/project',
+        status: 'offline',
+        autoResumeAttempts: 0,
+        harnessLaunchFlags: ['--dangerously-skip-permissions', '', 42, null, tooLong, valid256],
+      },
+      {
+        sessionId: 'remote:host-a:work:@2',
+        workspaceId: 'ws-1',
+        host: 'host-a',
+        tmuxName: 'work',
+        windowName: 'work',
+        tmuxWindow: 'work:@2',
+        projectPath: '/srv/project',
+        status: 'offline',
+        autoResumeAttempts: 0,
+        harnessLaunchFlags: manyFlags,
+      },
+    ])
+
+    const parsed = parseRetainedRemoteRecords(raw)
+    expect(parsed).toHaveLength(2)
+    expect(parsed[0]?.harnessLaunchFlags).toEqual(['--dangerously-skip-permissions', valid256])
+    expect(parsed[1]?.harnessLaunchFlags).toHaveLength(24)
+    expect(parsed[1]?.harnessLaunchFlags).toEqual(manyFlags.slice(0, 24))
   })
 })

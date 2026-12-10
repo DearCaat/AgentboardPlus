@@ -25,6 +25,7 @@ export interface RetainedRemoteRecord {
   agentType?: AgentType
   agentSessionId?: string
   command?: string
+  harnessLaunchFlags?: string[]
   remoteTmuxIdentity?: string
   lastSeenAt: string
   missingSince?: string
@@ -167,8 +168,25 @@ export function canAutoResumeRecord(
   return true
 }
 
+function formatLaunchFlags(tokens: readonly string[]): string {
+  return tokens
+    .map((token) => (/^[A-Za-z0-9._:=/-]+$/.test(token) ? token : shellQuote(token)))
+    .join(' ')
+    .trim()
+}
+
+function stripTrailingShellFallback(command: string): string {
+  return command.replace(/;\s*exec\s+.*$/, '').trim()
+}
+
+function wrapResumeWithShellFallback(resumeCmd: string, fallbackShell: string): string {
+  const shellTail = fallbackShell.trim()
+  if (!shellTail) return resumeCmd
+  return `${resumeCmd}; ${shellTail}`
+}
+
 export function buildRemoteResumeCommand(
-  record: Pick<RetainedRemoteRecord, 'agentType' | 'agentSessionId' | 'command' | 'tmuxName'>,
+  record: Pick<RetainedRemoteRecord, 'agentType' | 'agentSessionId' | 'command' | 'harnessLaunchFlags' | 'tmuxName'>,
   getTemplate: (agentType: AgentType) => string,
   fallbackShell: string,
   baseTmuxSession: string,
@@ -182,43 +200,45 @@ export function buildRemoteResumeCommand(
   const template = getTemplate(agentType)
   const baseResumeCmd = template.replace(/\{sessionId\}/g, shellQuote(sessionId))
 
-  if (!record.command?.trim()) {
-    return { command: baseResumeCmd, isResume: true }
+  let flags = ''
+  if (record.harnessLaunchFlags && record.harnessLaunchFlags.length > 0) {
+    flags = formatLaunchFlags(record.harnessLaunchFlags)
+  } else if (record.command?.trim()) {
+    const stripped = stripTrailingShellFallback(record.command)
+    const normalized = normalizePaneStartCommand(stripped)
+    const exeName = commandExecutableBasename(normalized)
+    const allowedExes = HARNESS_EXECUTABLES[agentType]
+    if (allowedExes?.has(exeName)) {
+      const resumableArg = /(?:"[^"]*"|'[^']*'|\S+)/
+      let parsed = normalized
+        .replace(/^\S+\s*/, '')
+        .replace(new RegExp(`--resume(?:\\s+|=)${resumableArg.source}`, 'g'), '')
+        .replace(new RegExp(`\\bresume\\s+${resumableArg.source}`, 'g'), '')
+        .replace(new RegExp(`--session(?:\\s+|=)${resumableArg.source}`, 'g'), '')
+
+      if (agentType === 'antigravity') {
+        parsed = parsed
+          .replace(new RegExp(`(?:^|\\s)(?:--conversation|-r)(?:\\s+|=)${resumableArg.source}`, 'g'), ' ')
+          .replace(/(?:^|\s)(?:-c|--continue)(?=\s|$)/g, ' ')
+      }
+
+      flags = parsed.replace(/\s+/g, ' ').trim()
+    }
   }
 
-  const normalized = normalizePaneStartCommand(record.command)
-  const exeName = commandExecutableBasename(normalized)
-  const allowedExes = HARNESS_EXECUTABLES[agentType]
-  if (!allowedExes?.has(exeName)) {
-    // Pane started as a shell (bash/zsh/exec) rather than the harness directly.
-    return { command: baseResumeCmd, isResume: true }
+  let resumeCmd = baseResumeCmd
+  if (flags) {
+    const firstSpace = baseResumeCmd.indexOf(' ')
+    if (firstSpace === -1) {
+      resumeCmd = `${baseResumeCmd} ${flags}`
+    } else {
+      const exe = baseResumeCmd.slice(0, firstSpace)
+      const rest = baseResumeCmd.slice(firstSpace + 1)
+      resumeCmd = `${exe} ${flags} ${rest}`
+    }
   }
 
-  const resumableArg = /(?:"[^"]*"|'[^']*'|\S+)/
-  let flags = normalized
-    .replace(/^\S+\s*/, '')
-    .replace(new RegExp(`--resume(?:\\s+|=)${resumableArg.source}`, 'g'), '')
-    .replace(new RegExp(`\\bresume\\s+${resumableArg.source}`, 'g'), '')
-    .replace(new RegExp(`--session(?:\\s+|=)${resumableArg.source}`, 'g'), '')
-
-  if (agentType === 'antigravity') {
-    flags = flags
-      .replace(new RegExp(`(?:^|\\s)--conversation(?:\\s+|=)${resumableArg.source}`, 'g'), ' ')
-      .replace(/(?:^|\s)(?:-c|--continue)(?=\s|$)/g, ' ')
-  }
-
-  flags = flags.replace(/\s+/g, ' ').trim()
-  if (!flags) {
-    return { command: baseResumeCmd, isResume: true }
-  }
-
-  const firstSpace = baseResumeCmd.indexOf(' ')
-  if (firstSpace === -1) {
-    return { command: `${baseResumeCmd} ${flags}`, isResume: true }
-  }
-  const exe = baseResumeCmd.slice(0, firstSpace)
-  const rest = baseResumeCmd.slice(firstSpace + 1)
-  return { command: `${exe} ${flags} ${rest}`, isResume: true }
+  return { command: wrapResumeWithShellFallback(resumeCmd, fallbackShell), isResume: true }
 }
 
 export function parseRetainedRemoteRecords(raw: string | null | undefined): RetainedRemoteRecord[] {
@@ -256,6 +276,9 @@ export function parseRetainedRemoteRecords(raw: string | null | undefined): Reta
         agentType: typeof item.agentType === 'string' ? item.agentType as AgentType : undefined,
         agentSessionId: typeof item.agentSessionId === 'string' && item.agentSessionId ? item.agentSessionId : undefined,
         command: typeof item.command === 'string' && item.command ? item.command : undefined,
+        harnessLaunchFlags: Array.isArray(item.harnessLaunchFlags)
+          ? item.harnessLaunchFlags.filter((t): t is string => typeof t === 'string' && t.length > 0 && t.length <= 256).slice(0, 24)
+          : undefined,
         remoteTmuxIdentity: typeof item.remoteTmuxIdentity === 'string' && item.remoteTmuxIdentity ? item.remoteTmuxIdentity : undefined,
         lastSeenAt: typeof item.lastSeenAt === 'string' && item.lastSeenAt ? item.lastSeenAt : new Date().toISOString(),
         missingSince: typeof item.missingSince === 'string' ? item.missingSince : undefined,
@@ -370,6 +393,7 @@ function recordFromLiveSession(
     agentType: session.agentType ?? previous?.agentType,
     agentSessionId: session.agentSessionId ?? previous?.agentSessionId,
     command: session.command ?? previous?.command,
+    harnessLaunchFlags: session.harnessLaunchFlags !== undefined ? session.harnessLaunchFlags : previous?.harnessLaunchFlags,
     remoteTmuxIdentity: session.remoteTmuxIdentity ?? previous?.remoteTmuxIdentity,
     lastSeenAt: nowIso,
     missingSince: undefined,
@@ -603,6 +627,7 @@ function recordsEqual(a: readonly RetainedRemoteRecord[], b: readonly RetainedRe
       left.agentType !== right.agentType ||
       left.agentSessionId !== right.agentSessionId ||
       left.command !== right.command ||
+      !stringArraysEqual(left.harnessLaunchFlags, right.harnessLaunchFlags) ||
       left.remoteTmuxIdentity !== right.remoteTmuxIdentity ||
       left.status !== right.status ||
       left.statusMessage !== right.statusMessage ||
@@ -611,6 +636,15 @@ function recordsEqual(a: readonly RetainedRemoteRecord[], b: readonly RetainedRe
     ) {
       return false
     }
+  }
+  return true
+}
+
+function stringArraysEqual(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
   }
   return true
 }

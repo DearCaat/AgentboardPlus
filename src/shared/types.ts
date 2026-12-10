@@ -80,6 +80,8 @@ export interface Session {
   host?: string
   remote?: boolean
   command?: string
+  /** Safe reusable CLI launch flags captured from the live remote harness process (e.g. YOLO / permission flags). */
+  harnessLaunchFlags?: string[]
   agentSessionId?: string
   agentSessionName?: string
   logFilePath?: string

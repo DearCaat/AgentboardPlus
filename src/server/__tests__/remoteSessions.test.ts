@@ -71,7 +71,7 @@ test.skipIf(process.platform !== 'linux' || !Bun.which('python3') || !existsSync
       writeFileSync(registry, JSON.stringify({ ...record, procStart: '0' }))
       expect(probe()).toBe('')
       writeFileSync(registry, JSON.stringify(record))
-      expect(JSON.parse(probe())).toEqual({ [paneKey]: { sessionId, lastResponseAt: replyAt } })
+      expect(JSON.parse(probe())).toEqual({ [paneKey]: { sessionId, lastResponseAt: replyAt, launchFlags: [] } })
     } finally {
       processWithCustomName.kill()
       await processWithCustomName.exited
@@ -110,7 +110,7 @@ test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
         remoteHarnessProbeCommand('codex-test', [pane], { [pane]: id })
       const probe = Bun.spawnSync(['sh', '-c', cmd], { stdout: 'pipe', stderr: 'pipe' })
       expect(probe.exitCode).toBe(0)
-      expect(JSON.parse(probe.stdout.toString().split('\n')[1])).toEqual({ [pane]: { sessionId: id, lastResponseAt: reply } })
+      expect(JSON.parse(probe.stdout.toString().split('\n')[1])).toEqual({ [pane]: { sessionId: id, lastResponseAt: reply, launchFlags: [] } })
     } finally {
       processWithCustomHome.kill()
       await processWithCustomHome.exited
@@ -162,7 +162,7 @@ test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
           const parsed = JSON.parse(line)
           if (parsed[pane]?.sessionId === id) {
             expect(parsed).toEqual({
-              [pane]: { agentType: 'antigravity', sessionId: id, lastResponseAt: reply },
+              [pane]: { agentType: 'antigravity', sessionId: id, lastResponseAt: reply, launchFlags: [] },
             })
             return
           }
@@ -1176,5 +1176,123 @@ describe('orphan agentboard-ws-* view session cleanup', () => {
     expect(cmd).toContain('agentboard-ws-orphan-old;')
     expect(cmd).not.toContain('paper')
     expect(cmd).not.toContain('agentbus')
+  })
+})
+describe('applyRemoteHarnessMetadata', () => {
+  function makeSession(overrides: Partial<Session> = {}): Session {
+    return {
+      id: 'remote:remote-host:work:@1',
+      name: 'work',
+      tmuxWindow: 'work:@1',
+      projectPath: '/srv/project',
+      status: 'waiting',
+      lastActivity: '2026-01-01T00:00:00.000Z',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      source: 'external',
+      host: 'remote-host',
+      remote: true,
+      ...overrides,
+    }
+  }
+
+  test('writes sanitized harnessLaunchFlags and filters invalid or oversized tokens', () => {
+    const session = makeSession({ agentType: 'claude' })
+    const paneKeys = new Map([[session.id, '1954:@1:4242']])
+    const id = 'de7c68aa-f628-4882-bfb0-9e21a821c5ec'
+    const maxLenValid = 'x'.repeat(256)
+    const tooLong = 'y'.repeat(257)
+    const manyFlags = Array.from({ length: 26 }, (_, i) => `flag-${i}`)
+
+    applyRemoteHarnessMetadata(
+      [session],
+      paneKeys,
+      JSON.stringify({
+        '1954:@1:4242': {
+          sessionId: id,
+          launchFlags: [
+            '--dangerously-skip-permissions',
+            '',
+            123,
+            null,
+            'bad\nflag',
+            'bad\rflag',
+            'bad\0flag',
+            tooLong,
+            maxLenValid,
+          ],
+        },
+      }),
+    )
+
+    expect(session.agentSessionId).toBe(id)
+    expect(session.harnessLaunchFlags).toEqual([
+      '--dangerously-skip-permissions',
+      maxLenValid,
+    ])
+
+    applyRemoteHarnessMetadata(
+      [session],
+      paneKeys,
+      JSON.stringify({
+        '1954:@1:4242': {
+          sessionId: id,
+          launchFlags: manyFlags,
+        },
+      }),
+    )
+    expect(session.harnessLaunchFlags).toHaveLength(24)
+    expect(session.harnessLaunchFlags).toEqual(manyFlags.slice(0, 24))
+  })
+
+  test('writes harnessLaunchFlags even when sessionId is not ready', () => {
+    const claudePending = makeSession({ id: 'remote:remote-host:work:@1', agentType: 'claude' })
+    const codexMismatched = makeSession({
+      id: 'remote:remote-host:work:@2',
+      tmuxWindow: 'work:@2',
+      agentType: 'codex',
+      agentSessionId: '11111111-1111-1111-1111-111111111111',
+    })
+    const paneKeys = new Map([
+      [claudePending.id, '1954:@1:5001'],
+      [codexMismatched.id, '1954:@2:5002'],
+    ])
+
+    applyRemoteHarnessMetadata(
+      [claudePending, codexMismatched],
+      paneKeys,
+      JSON.stringify({
+        '1954:@1:5001': {
+          sessionId: null,
+          launchFlags: ['--dangerously-skip-permissions', '--model', 'opus'],
+        },
+        '1954:@2:5002': {
+          sessionId: '22222222-2222-2222-2222-222222222222',
+          launchFlags: ['--dangerously-bypass-approvals-and-sandbox'],
+        },
+      }),
+    )
+
+    expect(claudePending.agentSessionId).toBeUndefined()
+    expect(claudePending.harnessLaunchFlags).toEqual(['--dangerously-skip-permissions', '--model', 'opus'])
+    expect(codexMismatched.agentSessionId).toBe('11111111-1111-1111-1111-111111111111')
+    expect(codexMismatched.harnessLaunchFlags).toEqual(['--dangerously-bypass-approvals-and-sandbox'])
+  })
+
+  test('clears harnessLaunchFlags on empty array and preserves on omitted launchFlags', () => {
+    const session = makeSession({
+      agentType: 'antigravity',
+      harnessLaunchFlags: ['--dangerously-skip-permissions'],
+    })
+    const paneKeys = new Map([[session.id, '1954:@1:6001']])
+
+    applyRemoteHarnessMetadata([session], paneKeys, JSON.stringify({
+      '1954:@1:6001': { agentType: 'antigravity', sessionId: null },
+    }))
+    expect(session.harnessLaunchFlags).toEqual(['--dangerously-skip-permissions'])
+
+    applyRemoteHarnessMetadata([session], paneKeys, JSON.stringify({
+      '1954:@1:6001': { agentType: 'antigravity', sessionId: null, launchFlags: [] },
+    }))
+    expect(session.harnessLaunchFlags).toEqual([])
   })
 })
