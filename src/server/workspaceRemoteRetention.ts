@@ -55,6 +55,13 @@ export function tmuxSessionNameFromWindow(tmuxWindow: string, fallback: string):
   return candidate || fallback
 }
 
+export function tmuxWindowIdFromTarget(tmuxWindow: string): string | null {
+  const idx = tmuxWindow.lastIndexOf(':')
+  if (idx < 0) return null
+  const winId = tmuxWindow.slice(idx + 1).trim()
+  return winId || null
+}
+
 export function isValidRecreateTmuxName(name: string, baseTmuxSession: string): boolean {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(name)) return false
   if (name === baseTmuxSession || name.startsWith(baseTmuxSession + '-ws-')) return false
@@ -176,13 +183,24 @@ function formatLaunchFlags(tokens: readonly string[]): string {
 }
 
 function stripTrailingShellFallback(command: string): string {
-  return command.replace(/;\s*exec\s+.*$/, '').trim()
+  const withoutTail = command.replace(/;\s*exec\s+.*$/, '').trim()
+  const match = withoutTail.match(/^(?:PATH="[^"]*"\s+)?"\$\{SHELL:-\/bin\/sh\}"\s+-lic\s+([\s\S]+)$/)
+  if (!match) return withoutTail
+  const inner = match[1]!.trim()
+  if (inner.startsWith("'") && inner.endsWith("'")) {
+    return inner.slice(1, -1).replace(/'\\''/g, "'")
+  }
+  return inner
 }
 
 function wrapResumeWithShellFallback(resumeCmd: string, fallbackShell: string): string {
+  // Run inside an interactive login shell so user RC files (~/.zshrc, ~/.bashrc)
+  // and common user PATHs (~/.local/bin, /opt/homebrew/bin) as well as shell
+  // wrapper functions (e.g. agy) are loaded before invoking the harness.
+  const launched = `PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" "\${SHELL:-/bin/sh}" -lic ${shellQuote(resumeCmd)}`
   const shellTail = fallbackShell.trim()
-  if (!shellTail) return resumeCmd
-  return `${resumeCmd}; ${shellTail}`
+  if (!shellTail) return launched
+  return `${launched}; ${shellTail}`
 }
 
 export function buildRemoteResumeCommand(
@@ -423,10 +441,20 @@ export function reconcileRetainedRecords(input: ReconcileRetainedInput): Reconci
   const nowIso = new Date(now).toISOString()
 
   const liveRemoteById = new Map<string, Session>()
+  const liveRemoteByTmuxIdentity = new Map<string, Session[]>()
   const liveRemoteByConversation = new Map<string, Session[]>()
   for (const session of liveSessions) {
     if (!session.remote || !session.host) continue
     liveRemoteById.set(session.id, session)
+    if (session.remoteTmuxIdentity) {
+      const winId = tmuxWindowIdFromTarget(session.tmuxWindow)
+      if (winId) {
+        const identityKey = `${session.host}\0${session.remoteTmuxIdentity}\0${winId}`
+        const list = liveRemoteByTmuxIdentity.get(identityKey)
+        if (list) list.push(session)
+        else liveRemoteByTmuxIdentity.set(identityKey, [session])
+      }
+    }
     if (session.agentType && session.agentSessionId) {
       const convKey = `${session.host}\0${session.agentType}\0${session.agentSessionId}`
       const list = liveRemoteByConversation.get(convKey)
@@ -476,6 +504,28 @@ export function reconcileRetainedRecords(input: ReconcileRetainedInput): Reconci
     if (!memberIds || !memberIds.has(prev.sessionId)) continue
     const key = retainedKey(prev.workspaceId, prev.sessionId)
     if (nextByKey.has(key)) continue // already live
+
+    // 2a-0. Remote tmux rename: same (host, remoteTmuxIdentity, windowId) means
+    // the exact same live tmux window was renamed (e.g. `tmux rename-session`),
+    // so remap workspace org/retention metadata to the new sessionId & tmuxName.
+    if (prev.remoteTmuxIdentity) {
+      const prevWinId = tmuxWindowIdFromTarget(prev.tmuxWindow)
+      if (prevWinId) {
+        const identityKey = `${prev.host}\0${prev.remoteTmuxIdentity}\0${prevWinId}`
+        const candidates = liveRemoteByTmuxIdentity.get(identityKey) ?? []
+        const renamedMatch = candidates.find(
+          (candidate) =>
+            !nextByKey.has(retainedKey(prev.workspaceId, candidate.id)) &&
+            !(prev.agentSessionId && candidate.agentSessionId && prev.agentSessionId !== candidate.agentSessionId),
+        )
+        if (renamedMatch) {
+          const mapped = recordFromLiveSession(prev.workspaceId, renamedMatch, prev, nowIso)
+          nextByKey.set(retainedKey(prev.workspaceId, renamedMatch.id), mapped)
+          remaps.push({ workspaceId: prev.workspaceId, oldSessionId: prev.sessionId, newSession: renamedMatch })
+          continue
+        }
+      }
+    }
 
     // 2a. Dedup: check if a live session on the same host already has this conversation
     if (prev.agentType && prev.agentSessionId) {

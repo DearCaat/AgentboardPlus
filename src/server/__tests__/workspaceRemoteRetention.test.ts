@@ -17,6 +17,12 @@ import {
 
 const FALLBACK_SHELL = 'exec "${SHELL:-/bin/sh}" -l'
 const BASE_TMUX = 'agentboard'
+const LOGIN_PATH_PREFIX = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" "${SHELL:-/bin/sh}" -lic'
+
+function wrapExpected(resumeCmd: string): string {
+  const quoted = `'${resumeCmd.replace(/'/g, "'\\''")}'`
+  return `${LOGIN_PATH_PREFIX} ${quoted}; ${FALLBACK_SHELL}`
+}
 
 function templateFor(agentType: AgentType): string {
   switch (agentType) {
@@ -145,7 +151,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(claudeBuilt).toEqual({
-      command: `claude --dangerously-skip-permissions --model sonnet --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
+      command: wrapExpected('claude --dangerously-skip-permissions --model sonnet --resume 11111111-1111-1111-1111-111111111111'),
       isResume: true,
     })
 
@@ -161,7 +167,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(codexBuilt).toEqual({
-      command: `codex --yolo resume 22222222-2222-2222-2222-222222222222; ${FALLBACK_SHELL}`,
+      command: wrapExpected('codex --yolo resume 22222222-2222-2222-2222-222222222222'),
       isResume: true,
     })
 
@@ -177,7 +183,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(agyBuilt).toEqual({
-      command: `agy --sandbox --conversation 33333333-3333-3333-3333-333333333333; ${FALLBACK_SHELL}`,
+      command: wrapExpected('agy --sandbox --conversation 33333333-3333-3333-3333-333333333333'),
       isResume: true,
     })
   })
@@ -196,7 +202,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
         BASE_TMUX,
       )
       expect(built).toEqual({
-        command: `claude --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
+        command: wrapExpected('claude --resume 11111111-1111-1111-1111-111111111111'),
         isResume: true,
       })
     }
@@ -268,7 +274,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(agyBuilt).toEqual({
-      command: `agy --dangerously-skip-permissions --conversation 33333333-3333-3333-3333-333333333333; ${FALLBACK_SHELL}`,
+      command: wrapExpected('agy --dangerously-skip-permissions --conversation 33333333-3333-3333-3333-333333333333'),
       isResume: true,
     })
 
@@ -285,7 +291,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(claudeBuilt).toEqual({
-      command: `claude --dangerously-skip-permissions --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
+      command: wrapExpected('claude --dangerously-skip-permissions --resume 11111111-1111-1111-1111-111111111111'),
       isResume: true,
     })
 
@@ -302,7 +308,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(codexBuilt).toEqual({
-      command: `codex --dangerously-bypass-approvals-and-sandbox resume 22222222-2222-2222-2222-222222222222; ${FALLBACK_SHELL}`,
+      command: wrapExpected('codex --dangerously-bypass-approvals-and-sandbox resume 22222222-2222-2222-2222-222222222222'),
       isResume: true,
     })
   })
@@ -320,7 +326,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(claudeRebuilt).toEqual({
-      command: `claude --dangerously-skip-permissions --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
+      command: wrapExpected('claude --dangerously-skip-permissions --resume 11111111-1111-1111-1111-111111111111'),
       isResume: true,
     })
 
@@ -336,7 +342,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(agyRebuilt).toEqual({
-      command: `agy --dangerously-skip-permissions --conversation 33333333-3333-3333-3333-333333333333; ${FALLBACK_SHELL}`,
+      command: wrapExpected('agy --dangerously-skip-permissions --conversation 33333333-3333-3333-3333-333333333333'),
       isResume: true,
     })
   })
@@ -355,9 +361,75 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       BASE_TMUX,
     )
     expect(built).toEqual({
-      command: `claude --add-dir '/path/with space' --resume 11111111-1111-1111-1111-111111111111; ${FALLBACK_SHELL}`,
+      command: wrapExpected("claude --add-dir '/path/with space' --resume 11111111-1111-1111-1111-111111111111"),
       isResume: true,
     })
+  })
+
+  test('unwraps PATH + interactive login shell wrapper on repeated restart without double -lic or exec', () => {
+    const firstAgy = buildRemoteResumeCommand(
+      {
+        agentType: 'antigravity',
+        agentSessionId: '33333333-3333-3333-3333-333333333333',
+        command: FALLBACK_SHELL,
+        harnessLaunchFlags: ['--dangerously-skip-permissions'],
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    const secondAgy = buildRemoteResumeCommand(
+      {
+        agentType: 'antigravity',
+        agentSessionId: '33333333-3333-3333-3333-333333333333',
+        command: firstAgy.command,
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(secondAgy).toEqual({
+      command: wrapExpected('agy --dangerously-skip-permissions --conversation 33333333-3333-3333-3333-333333333333'),
+      isResume: true,
+    })
+    expect(secondAgy.command.match(/-lic /g)).toHaveLength(1)
+    expect(secondAgy.command.match(/; exec /g)).toHaveLength(1)
+
+    const firstClaudeWithSpace = buildRemoteResumeCommand(
+      {
+        agentType: 'claude',
+        agentSessionId: '11111111-1111-1111-1111-111111111111',
+        command: FALLBACK_SHELL,
+        harnessLaunchFlags: ['--dangerously-skip-permissions', '--add-dir', '/path/with space'],
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(firstClaudeWithSpace.command).toBe(
+      String.raw`${LOGIN_PATH_PREFIX} 'claude --dangerously-skip-permissions --add-dir '\''/path/with space'\'' --resume 11111111-1111-1111-1111-111111111111'; ${FALLBACK_SHELL}`,
+    )
+
+    const secondClaudeWithSpace = buildRemoteResumeCommand(
+      {
+        agentType: 'claude',
+        agentSessionId: '11111111-1111-1111-1111-111111111111',
+        command: firstClaudeWithSpace.command,
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(secondClaudeWithSpace).toEqual({
+      command: firstClaudeWithSpace.command,
+      isResume: true,
+    })
+    expect(secondClaudeWithSpace.command.match(/-lic /g)).toHaveLength(1)
+    expect(secondClaudeWithSpace.command.match(/; exec /g)).toHaveLength(1)
   })
 })
 
@@ -798,6 +870,100 @@ describe('reconcileRetainedRecords', () => {
     })
     expect(cleared.changed).toBe(true)
     expect(cleared.records[0]?.harnessLaunchFlags).toEqual([])
+  })
+
+  test('remaps renamed remote tmux session by (host, remoteTmuxIdentity, windowId) and preserves harness metadata', () => {
+    const prev = makeRetainedRecord({
+      sessionId: 'remote:host-a:maintenance:@3',
+      host: 'host-a',
+      tmuxName: 'maintenance',
+      windowName: 'maintenance',
+      tmuxWindow: 'maintenance:@3',
+      remoteTmuxIdentity: '$5:1001:1700000000',
+      agentType: 'antigravity',
+      agentSessionId: '33333333-3333-3333-3333-333333333333',
+      harnessLaunchFlags: ['--dangerously-skip-permissions'],
+      status: 'live',
+    })
+    const renamedLive = makeRemoteSession({
+      id: 'remote:host-a:ops:@3',
+      host: 'host-a',
+      name: 'ops',
+      tmuxWindow: 'ops:@3',
+      remoteTmuxIdentity: '$5:1001:1700000000',
+      agentType: undefined,
+      agentSessionId: undefined,
+      harnessLaunchFlags: undefined,
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [prev],
+      workspaceMembership: new Map([['ws-1', new Set([prev.sessionId])]]),
+      liveSessions: [renamedLive],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 260_000,
+    })
+
+    expect(result.toAutoResume).toEqual([])
+    expect(result.remaps).toEqual([
+      { workspaceId: 'ws-1', oldSessionId: prev.sessionId, newSession: renamedLive },
+    ])
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]?.sessionId).toBe('remote:host-a:ops:@3')
+    expect(result.records[0]?.tmuxName).toBe('ops')
+    expect(result.records[0]?.tmuxWindow).toBe('ops:@3')
+    expect(result.records[0]?.status).toBe('live')
+    expect(result.records[0]?.agentType).toBe('antigravity')
+    expect(result.records[0]?.agentSessionId).toBe('33333333-3333-3333-3333-333333333333')
+    expect(result.records[0]?.harnessLaunchFlags).toEqual(['--dangerously-skip-permissions'])
+  })
+
+  test('does not remap by windowId when remoteTmuxIdentity changes after server restart without matching agentSessionId', () => {
+    const prev = makeRetainedRecord({
+      sessionId: 'remote:host-a:maintenance:@3',
+      host: 'host-a',
+      tmuxName: 'maintenance',
+      windowName: 'maintenance',
+      tmuxWindow: 'maintenance:@3',
+      remoteTmuxIdentity: '$5:1001:1700000000',
+      agentType: 'claude',
+      agentSessionId: '11111111-1111-1111-1111-111111111111',
+      status: 'offline',
+    })
+    const restartedOtherLive = makeRemoteSession({
+      id: 'remote:host-a:ops:@3',
+      host: 'host-a',
+      name: 'ops',
+      tmuxWindow: 'ops:@3',
+      remoteTmuxIdentity: '$5:2002:1700000500',
+      agentType: 'claude',
+      agentSessionId: undefined,
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [prev],
+      workspaceMembership: new Map([['ws-1', new Set([prev.sessionId])]]),
+      liveSessions: [restartedOtherLive],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(['host-a']),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 270_000,
+    })
+
+    expect(result.remaps).toEqual([])
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]?.sessionId).toBe(prev.sessionId)
+    expect(result.records[0]?.tmuxName).toBe('maintenance')
+    expect(result.records[0]?.status).toBe('resuming')
+    expect(result.toAutoResume.map((r) => r.sessionId)).toEqual([prev.sessionId])
   })
 })
 
