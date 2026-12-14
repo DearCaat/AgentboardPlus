@@ -186,18 +186,31 @@ function stripTrailingShellFallback(command: string): string {
   const withoutTail = command.replace(/;\s*exec\s+.*$/, '').trim()
   const match = withoutTail.match(/^(?:PATH="[^"]*"\s+)?"\$\{SHELL:-\/bin\/sh\}"\s+-lic\s+([\s\S]+)$/)
   if (!match) return withoutTail
-  const inner = match[1]!.trim()
+  let inner = match[1]!.trim()
   if (inner.startsWith("'") && inner.endsWith("'")) {
-    return inner.slice(1, -1).replace(/'\\''/g, "'")
+    inner = inner.slice(1, -1).replace(/'\\''/g, "'")
   }
-  return inner
+  inner = inner.replace(/^PATH="[^"]*";\s*/, '')
+  inner = inner.replace(/^_w=0;\s*while\s+!\s+command\s+-v\s+[\s\S]*?done;\s*/, '')
+  return inner.trim()
 }
 
 function wrapResumeWithShellFallback(resumeCmd: string, fallbackShell: string): string {
   // Run inside an interactive login shell so user RC files (~/.zshrc, ~/.bashrc)
-  // and common user PATHs (~/.local/bin, /opt/homebrew/bin) as well as shell
-  // wrapper functions (e.g. agy) are loaded before invoking the harness.
-  const launched = `PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" "\${SHELL:-/bin/sh}" -lic ${shellQuote(resumeCmd)}`
+  // and shell wrapper functions (e.g. agy) are loaded. Prepend common user PATHs
+  // INSIDE -lic (after /etc/profile runs so it cannot clobber PATH), and wait up
+  // to 180s for the harness executable to appear when a container boots sshd
+  // before its bootstrap script finishes installing ~/.local/bin/<harness>.
+  const pathExport = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
+  const firstToken = resumeCmd.trim().split(/\s+/, 1)[0] ?? ''
+  const safeExe = /^[A-Za-z0-9._/@-]+$/.test(firstToken) ? firstToken : ''
+  const waitLoop = safeExe
+    ? `_w=0; while ! command -v ${shellQuote(safeExe)} >/dev/null 2>&1 && [ $_w -lt 90 ]; do [ $_w -eq 0 ] && printf "[agentboard] Waiting for %s...\\n" ${shellQuote(safeExe)}; sleep 2; hash -r 2>/dev/null || true; _w=$((_w+1)); done`
+    : ''
+  const innerScript = waitLoop
+    ? `${pathExport}; ${waitLoop}; ${resumeCmd}`
+    : `${pathExport}; ${resumeCmd}`
+  const launched = `"\${SHELL:-/bin/sh}" -lic ${shellQuote(innerScript)}`
   const shellTail = fallbackShell.trim()
   if (!shellTail) return launched
   return `${launched}; ${shellTail}`

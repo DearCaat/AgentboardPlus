@@ -17,11 +17,15 @@ import {
 
 const FALLBACK_SHELL = 'exec "${SHELL:-/bin/sh}" -l'
 const BASE_TMUX = 'agentboard'
-const LOGIN_PATH_PREFIX = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" "${SHELL:-/bin/sh}" -lic'
+const PATH_EXPORT = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
+const SHELL_LAUNCH_PREFIX = '"${SHELL:-/bin/sh}" -lic'
 
 function wrapExpected(resumeCmd: string): string {
-  const quoted = `'${resumeCmd.replace(/'/g, "'\\''")}'`
-  return `${LOGIN_PATH_PREFIX} ${quoted}; ${FALLBACK_SHELL}`
+  const exe = resumeCmd.trim().split(/\s+/, 1)[0] ?? ''
+  const waitLoop = `_w=0; while ! command -v ${exe} >/dev/null 2>&1 && [ $_w -lt 90 ]; do [ $_w -eq 0 ] && printf "[agentboard] Waiting for %s...\\n" ${exe}; sleep 2; hash -r 2>/dev/null || true; _w=$((_w+1)); done`
+  const inner = `${PATH_EXPORT}; ${waitLoop}; ${resumeCmd}`
+  const quoted = `'${inner.replace(/'/g, "'\\''")}'`
+  return `${SHELL_LAUNCH_PREFIX} ${quoted}; ${FALLBACK_SHELL}`
 }
 
 function templateFor(agentType: AgentType): string {
@@ -366,7 +370,7 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
     })
   })
 
-  test('unwraps PATH + interactive login shell wrapper on repeated restart without double -lic or exec', () => {
+  test('unwraps inner PATH + wait loop + interactive login shell wrapper on repeated restart and supports legacy format', () => {
     const firstAgy = buildRemoteResumeCommand(
       {
         agentType: 'antigravity',
@@ -379,6 +383,9 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       FALLBACK_SHELL,
       BASE_TMUX,
     )
+    expect(firstAgy.command.startsWith(`${SHELL_LAUNCH_PREFIX} '${PATH_EXPORT}; `)).toBe(true)
+    expect(firstAgy.command).toContain('while ! command -v agy')
+
     const secondAgy = buildRemoteResumeCommand(
       {
         agentType: 'antigravity',
@@ -395,7 +402,36 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       isResume: true,
     })
     expect(secondAgy.command.match(/-lic /g)).toHaveLength(1)
+    expect(secondAgy.command.match(/while ! command -v /g)).toHaveLength(1)
     expect(secondAgy.command.match(/; exec /g)).toHaveLength(1)
+
+    const firstCodex = buildRemoteResumeCommand(
+      {
+        agentType: 'codex',
+        agentSessionId: '22222222-2222-2222-2222-222222222222',
+        command: FALLBACK_SHELL,
+        harnessLaunchFlags: ['--dangerously-bypass-approvals-and-sandbox'],
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(firstCodex.command.startsWith(`${SHELL_LAUNCH_PREFIX} '${PATH_EXPORT}; `)).toBe(true)
+    expect(firstCodex.command).toContain('while ! command -v codex')
+    const secondCodex = buildRemoteResumeCommand(
+      {
+        agentType: 'codex',
+        agentSessionId: '22222222-2222-2222-2222-222222222222',
+        command: firstCodex.command,
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(secondCodex).toEqual({ command: firstCodex.command, isResume: true })
+    expect(secondCodex.command.match(/while ! command -v /g)).toHaveLength(1)
 
     const firstClaudeWithSpace = buildRemoteResumeCommand(
       {
@@ -409,8 +445,11 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       FALLBACK_SHELL,
       BASE_TMUX,
     )
+    expect(firstClaudeWithSpace.command.startsWith(`${SHELL_LAUNCH_PREFIX} '${PATH_EXPORT}; `)).toBe(true)
+    expect(firstClaudeWithSpace.command).toContain('while ! command -v claude')
+    expect(firstClaudeWithSpace.command).toContain(String.raw`'\''/path/with space'\''`)
     expect(firstClaudeWithSpace.command).toBe(
-      String.raw`${LOGIN_PATH_PREFIX} 'claude --dangerously-skip-permissions --add-dir '\''/path/with space'\'' --resume 11111111-1111-1111-1111-111111111111'; ${FALLBACK_SHELL}`,
+      wrapExpected("claude --dangerously-skip-permissions --add-dir '/path/with space' --resume 11111111-1111-1111-1111-111111111111"),
     )
 
     const secondClaudeWithSpace = buildRemoteResumeCommand(
@@ -429,7 +468,28 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
       isResume: true,
     })
     expect(secondClaudeWithSpace.command.match(/-lic /g)).toHaveLength(1)
+    expect(secondClaudeWithSpace.command.match(/while ! command -v /g)).toHaveLength(1)
     expect(secondClaudeWithSpace.command.match(/; exec /g)).toHaveLength(1)
+
+    const legacyWrapped = `${PATH_EXPORT} ${SHELL_LAUNCH_PREFIX} 'claude --dangerously-skip-permissions --resume 00000000-0000-0000-0000-000000000000'; ${FALLBACK_SHELL}`
+    const upgradedFromLegacy = buildRemoteResumeCommand(
+      {
+        agentType: 'claude',
+        agentSessionId: '11111111-1111-1111-1111-111111111111',
+        command: legacyWrapped,
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(upgradedFromLegacy).toEqual({
+      command: wrapExpected('claude --dangerously-skip-permissions --resume 11111111-1111-1111-1111-111111111111'),
+      isResume: true,
+    })
+    expect(upgradedFromLegacy.command.match(/-lic /g)).toHaveLength(1)
+    expect(upgradedFromLegacy.command.match(/while ! command -v /g)).toHaveLength(1)
+    expect(upgradedFromLegacy.command.match(/; exec /g)).toHaveLength(1)
   })
 })
 
