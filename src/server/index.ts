@@ -44,7 +44,7 @@ import { ensureTmux } from './prerequisites'
 import { applyNestedTmuxDecision, assertTestTmuxIsolation } from './tmuxIsolation'
 import { sanitizedTmuxEnv } from './tmuxEnv'
 import { createBoardAccessGate } from './boardAccess'
-import { codexStatusSessionId } from './codexStatus'
+import { codexStatusPanelNeedsSessionTab, codexStatusSessionId } from './codexStatus'
 import { closeTmuxArgs, parseTmuxCloseTarget, remoteTmuxIdentity, TMUX_CLOSE_FORMAT, tmuxSessionName } from './tmuxClose'
 import { administrator, canSendBoardMessage, canUseSession, sharedHttpAllowed, visibleBoardMessage, type BoardAccess } from './boardGrants'
 import { KillRateLimiter } from './killRateLimit'
@@ -1671,9 +1671,14 @@ app.put('/api/workspace/session-conversation', bodyLimit({ maxSize: 2048 }), asy
       return c.json({ error: 'The session ID changed. Try again.' }, 409)
     }
     updated = current
-    conversationId = codexStatusSessionId(output.join('\n'))
+    const paneText = output.join('\n')
+    conversationId = codexStatusSessionId(paneText)
     if (!conversationId) {
-      return c.json({ error: 'Run /status in this Codex terminal, keep the result visible, and try again.' }, 422)
+      return c.json({
+        error: codexStatusPanelNeedsSessionTab(paneText)
+          ? 'Switch to the Session tab in Codex /status (press → twice) and try again.'
+          : 'Run /status in this Codex terminal, keep the result visible, and try again.',
+      }, 422)
     }
   }
   if (!validPresetConversationId(conversationId)) return c.json({ error: 'Enter a valid harness session ID' }, 400)

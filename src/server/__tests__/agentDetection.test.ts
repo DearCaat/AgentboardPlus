@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { agentFamily, inferAgentType } from '../agentDetection'
+import { agentFamily, inferAgentType, normalizePaneStartCommand } from '../agentDetection'
 
 describe('inferAgentType', () => {
   test('detects devin commands', () => {
@@ -65,5 +65,34 @@ describe('agentFamily', () => {
     expect(agentFamily('gemini')).toBe('gemini')
     expect(agentFamily(null)).toBeNull()
     expect(agentFamily(undefined)).toBeNull()
+  })
+})
+
+describe('normalizePaneStartCommand', () => {
+  test('unwraps ${SHELL:-/bin/sh} -lic + PATH + wait loop + trailing exec fallback from retained remote resume', () => {
+    const startCommand =
+      "\"${SHELL:-/bin/sh}\" -lic 'PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; _w=0; while ! command -v '\\''codex'\\'' >/dev/null 2>&1 && [ $_w -lt 90 ]; do [ $_w -eq 0 ] && printf \"[agentboard] Waiting for %s...\\n\" '\\''codex'\\''; sleep 2; hash -r 2>/dev/null || true; _w=$((_w+1)); done; codex resume 01a27a71-bcf9-7692-ac1e-4eeef74eed91'; exec \"${SHELL:-/bin/sh}\" -l"
+    expect(normalizePaneStartCommand(startCommand)).toBe(
+      'codex resume 01a27a71-bcf9-7692-ac1e-4eeef74eed91',
+    )
+  })
+
+  test('unwraps new _ab_run() startup retry wrapper and bash/zsh -lc wrappers', () => {
+    const wrappedNew =
+      "\"${SHELL:-/bin/sh}\" -lic 'PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; _ab_run() { claude --dangerously-skip-permissions --resume 11111111-1111-1111-1111-111111111111; }; _t0=$(date +%s); while :; do _ab_run || break; done'; exec \"${SHELL:-/bin/sh}\" -l"
+    expect(normalizePaneStartCommand(wrappedNew)).toBe(
+      'claude --dangerously-skip-permissions --resume 11111111-1111-1111-1111-111111111111',
+    )
+    expect(normalizePaneStartCommand("/bin/zsh -ilc 'codex --yolo resume 22222222-2222-2222-2222-222222222222'")).toBe(
+      'codex --yolo resume 22222222-2222-2222-2222-222222222222',
+    )
+  })
+
+  test('unwraps tmux double-quoted pane_start_command with \\$ and \\" escapes from remote host', () => {
+    const rawStartCmd =
+      "\"\\\"\\${SHELL:-/bin/sh}\\\" -lic 'PATH=\\\"\\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\\$PATH\\\"; _w=0; while ! command -v codex >/dev/null 2>&1 && [ \\$_w -lt 90 ]; do [ \\$_w -eq 0 ] && printf \\\"[agentboard] Waiting for %s...\\\\n\\\" codex; sleep 2; hash -r 2>/dev/null || true; _w=$((_w+1)); done; codex resume 01a27a71-bcf9-7692-ac1e-4eeef74eed91'; exec \\\"\\${SHELL:-/bin/sh}\\\" -l\""
+    expect(normalizePaneStartCommand(rawStartCmd)).toBe(
+      'codex resume 01a27a71-bcf9-7692-ac1e-4eeef74eed91',
+    )
   })
 })

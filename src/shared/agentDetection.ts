@@ -14,7 +14,7 @@ function unquoteShellString(value: string): string {
     }
     if (first === '"' && last === '"') {
       // Best-effort: handle basic escapes.
-      return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+      return trimmed.slice(1, -1).replace(/\\(["$`\\])/g, '$1')
     }
   }
   return trimmed
@@ -80,13 +80,47 @@ export function agentFamily(agentType: AgentType | null | undefined): AgentFamil
   return agentType === 'claude-rp' ? 'claude' : agentType
 }
 
+function stripAgentboardInnerWrapper(inner: string): string {
+  let body = inner.trim().replace(/^PATH="[^"]*";\s*/, '')
+  const fnMatch = body.match(/^_ab_run\(\)\s*\{\s*([\s\S]+?);\s*\};(?:\s|$)/)
+  if (fnMatch) {
+    return fnMatch[1]!.trim()
+  }
+  body = body.replace(/^_w=0;\s*while\s+!\s+command\s+-v\s+[\s\S]*?\bdone;\s*/, '')
+  return body.trim()
+}
+
+function unwrapAgentboardShellWrapper(command: string): string | null {
+  const trimmed = command.trim()
+  const shellPattern = '(?:"\\$\\{SHELL:-/bin/sh\\}"|(?:\\/\\S+\\/)?(?:bash|sh|zsh))'
+  const singleQuoted = new RegExp(
+    `^(?:PATH="[^"]*"\\s+)?${shellPattern}\\s+-(?:lc|lic|ilc)\\s+'((?:[^']|'\\\\'')*)'(?:\\s*;\\s*exec\\s+.*)?$`,
+  )
+  const sqMatch = trimmed.match(singleQuoted)
+  if (sqMatch) {
+    return stripAgentboardInnerWrapper(sqMatch[1]!.replace(/'\\''/g, "'"))
+  }
+
+  const withoutExecTail = trimmed.replace(/;\s*exec\s+.*$/, '').trim()
+  const genericMatch = withoutExecTail.match(
+    new RegExp(`^(?:PATH="[^"]*"\\s+)?${shellPattern}\\s+-(?:lc|lic|ilc)\\s+([\\s\\S]+)$`),
+  )
+  if (genericMatch) {
+    return stripAgentboardInnerWrapper(unquoteShellString(genericMatch[1]!))
+  }
+
+  const bashUnwrapped = unwrapBashLoginWrapper(withoutExecTail)
+  return bashUnwrapped !== null ? stripAgentboardInnerWrapper(bashUnwrapped) : null
+}
+
 export function normalizePaneStartCommand(command: string): string {
   const trimmed = command.trim()
   if (!trimmed) return ''
+  const directUnwrapped = unwrapAgentboardShellWrapper(trimmed)
+  if (directUnwrapped !== null) return directUnwrapped
   // tmux #{pane_start_command} may wrap the entire command in quotes
   const unquoted = unquoteShellString(trimmed)
-  const unwrapped = unwrapBashLoginWrapper(unquoted)
-  return unwrapped ?? unquoted
+  return unwrapAgentboardShellWrapper(unquoted) ?? unquoted
 }
 
 function agentTypeFromBaseName(baseName: string): AgentType | undefined {

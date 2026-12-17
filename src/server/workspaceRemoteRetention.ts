@@ -184,31 +184,20 @@ function formatLaunchFlags(tokens: readonly string[]): string {
 
 function stripTrailingShellFallback(command: string): string {
   const withoutTail = command.replace(/;\s*exec\s+.*$/, '').trim()
-  const match = withoutTail.match(/^(?:PATH="[^"]*"\s+)?"\$\{SHELL:-\/bin\/sh\}"\s+-lic\s+([\s\S]+)$/)
-  if (!match) return withoutTail
-  let inner = match[1]!.trim()
-  if (inner.startsWith("'") && inner.endsWith("'")) {
-    inner = inner.slice(1, -1).replace(/'\\''/g, "'")
-  }
-  inner = inner.replace(/^PATH="[^"]*";\s*/, '')
-  inner = inner.replace(/^_w=0;\s*while\s+!\s+command\s+-v\s+[\s\S]*?done;\s*/, '')
-  return inner.trim()
+  return normalizePaneStartCommand(withoutTail)
 }
 
 function wrapResumeWithShellFallback(resumeCmd: string, fallbackShell: string): string {
   // Run inside an interactive login shell so user RC files (~/.zshrc, ~/.bashrc)
   // and shell wrapper functions (e.g. agy) are loaded. Prepend common user PATHs
-  // INSIDE -lic (after /etc/profile runs so it cannot clobber PATH), and wait up
-  // to 180s for the harness executable to appear when a container boots sshd
-  // before its bootstrap script finishes installing ~/.local/bin/<harness>.
+  // INSIDE -lic (after /etc/profile runs so it cannot clobber PATH), wait up to
+  // 180s for the harness executable to appear, and retry fast startup failures
+  // (e.g. runtime-init wrapper hydration races) within the same 180s budget.
   const pathExport = 'PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"'
   const firstToken = resumeCmd.trim().split(/\s+/, 1)[0] ?? ''
   const safeExe = /^[A-Za-z0-9._/@-]+$/.test(firstToken) ? firstToken : ''
-  const waitLoop = safeExe
-    ? `_w=0; while ! command -v ${shellQuote(safeExe)} >/dev/null 2>&1 && [ $_w -lt 90 ]; do [ $_w -eq 0 ] && printf "[agentboard] Waiting for %s...\\n" ${shellQuote(safeExe)}; sleep 2; hash -r 2>/dev/null || true; _w=$((_w+1)); done`
-    : ''
-  const innerScript = waitLoop
-    ? `${pathExport}; ${waitLoop}; ${resumeCmd}`
+  const innerScript = safeExe
+    ? `${pathExport}; _ab_run() { ${resumeCmd}; }; _t0=$(date +%s); _dl=$((_t0+180)); while ! command -v ${shellQuote(safeExe)} >/dev/null 2>&1 && [ "$(date +%s)" -lt "$_dl" ]; do [ -z "\${_w:-}" ] && { printf "[agentboard] Waiting for %s...\\n" ${shellQuote(safeExe)}; _w=1; }; sleep 2 || exit 130; hash -r 2>/dev/null || true; done; _a=0; while :; do _s=$(date +%s); _rc=0; _ab_run || _rc=$?; [ "$_rc" -eq 0 ] || [ "$_rc" -eq 130 ] || [ "$_rc" -eq 143 ] && break; _n=$(date +%s); [ $((_n-_s)) -ge 15 ] && [ "$_rc" -ne 78 ] && break; _a=$((_a+1)); [ "$_a" -ge 30 ] || [ "$_n" -ge "$_dl" ] && break; printf "[agentboard] %s exited (%s) during startup; retrying (%s/30)...\\n" ${shellQuote(safeExe)} "$_rc" "$_a"; sleep 3 || exit 130; hash -r 2>/dev/null || true; done; exit "$_rc"`
     : `${pathExport}; ${resumeCmd}`
   const launched = `"\${SHELL:-/bin/sh}" -lic ${shellQuote(innerScript)}`
   const shellTail = fallbackShell.trim()

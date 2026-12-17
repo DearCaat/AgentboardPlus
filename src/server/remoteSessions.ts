@@ -1,4 +1,4 @@
-import { codexFooterSessionId } from './codexStatus'
+import { codexFooterSessionId, codexFooterShortId } from './codexStatus'
 import { inferAgentType, normalizePaneStartCommand } from './agentDetection'
 import { config } from './config'
 import { resolveExternalDisplayName } from './displayName'
@@ -518,6 +518,7 @@ async function captureRemotePaneStatus(
   timeoutMs: number,
   codexIds: Record<string, string>,
   agyIds: Record<string, string> = {},
+  codexPrefixes: Record<string, string> = {},
 ): Promise<void> {
   const separator = crypto.randomUUID()
   let cmd = buildBatchCaptureCommand(sessions, separator)
@@ -525,9 +526,9 @@ async function captureRemotePaneStatus(
   const probeMarker = separator + ':harness'
   const probeKeys = sessions.flatMap(session => {
     const key = paneKeys.get(session.id)
-    return key && (session.agentType !== 'codex' || codexIds[key]) ? [key] : []
+    return key && (session.agentType !== 'codex' || codexIds[key] || codexPrefixes[key]) ? [key] : []
   })
-  if (probeKeys.length) cmd += ' ' + remoteHarnessProbeCommand(probeMarker, probeKeys, codexIds, agyIds)
+  if (probeKeys.length) cmd += ' ' + remoteHarnessProbeCommand(probeMarker, probeKeys, codexIds, agyIds, codexPrefixes)
 
   const args = ['ssh', ...sshOptions, host, cmd]
   const proc = Bun.spawn(args, { stdout: 'pipe', stderr: 'pipe', env: { ...process.env } })
@@ -565,20 +566,41 @@ async function captureRemotePaneStatus(
   const screen = probeIndex >= 0 ? stdout.slice(0, probeIndex) : stdout
   const captures = parseBatchCaptureOutput(screen, sessions, separator)
   const visibleIds: Record<string, string> = {}
+  const visiblePrefixes: Record<string, string> = {}
   const segments = screen.split(separator)
   for (const [index, session] of sessions.entries()) {
     if (session.agentType !== 'codex') continue
     const pane = paneKeys.get(session.id)
-    const thread = pane && codexFooterSessionId(segments[index] ?? '')
-    if (!pane || !thread) continue
-    session.codexFooterSessionId = thread
-    if (thread === codexIds[pane]) continue
-    session.agentSessionId = thread
+    if (!pane) continue
+    const segment = segments[index] ?? ''
+    const thread = codexFooterSessionId(segment)
+    if (thread) {
+      session.codexFooterShortId = undefined
+      session.codexFooterSessionId = thread
+      if (thread === codexIds[pane]) continue
+      session.agentSessionId = thread
+      session.lastResponseAt = undefined
+      visibleIds[pane] = thread
+      continue
+    }
+    const shortId = codexFooterShortId(segment)
+    session.codexFooterShortId = shortId
+    if (!shortId) continue
+    const currentId = session.agentSessionId ?? codexIds[pane]
+    if (currentId && currentId.toLowerCase().startsWith(shortId.toLowerCase() + '-')) {
+      session.codexFooterSessionId = currentId
+      continue
+    }
+    session.codexFooterSessionId = undefined
     session.lastResponseAt = undefined
-    visibleIds[pane] = thread
+    if (session.agentSessionId && !session.agentSessionId.toLowerCase().startsWith(shortId.toLowerCase() + '-')) {
+      session.agentSessionId = undefined
+    }
+    visiblePrefixes[pane] = shortId
   }
-  if (Object.keys(visibleIds).length) {
-    const cmd = remoteHarnessProbeCommand(probeMarker, Object.keys(visibleIds), visibleIds)
+  const followUpPanes = [...new Set([...Object.keys(visibleIds), ...Object.keys(visiblePrefixes)])]
+  if (followUpPanes.length) {
+    const cmd = remoteHarnessProbeCommand(probeMarker, followUpPanes, visibleIds, {}, visiblePrefixes)
     const result = Bun.spawn(['ssh', ...sshOptions, host, cmd], { stdout: 'pipe', stderr: 'ignore' })
     const timer = setTimeout(() => { try { result.kill?.() } catch {} }, timeoutMs)
     try {
@@ -669,21 +691,26 @@ async function pollHost(
   // Capture pane content and enrich with inferred status
   if (sessions.length > 0) {
     const codexIds: Record<string, string> = {}
+    const codexPrefixes: Record<string, string> = {}
     const agyIds: Record<string, string> = {}
     const previousById = new Map(previousSessions.map(session => [session.id, session]))
     for (const session of sessions) {
       const pane = paneKeys.get(session.id)
       if (session.agentType === 'codex') {
         const previous = previousById.get(session.id)
-        const observed = previous?.remoteTmuxIdentity === session.remoteTmuxIdentity &&
+        const sameIdentity = previous?.remoteTmuxIdentity === session.remoteTmuxIdentity &&
           previous?.createdAt === session.createdAt && previous?.codexIdentityPane === pane
-          ? previous.codexFooterSessionId : undefined
+        const observed = sameIdentity ? previous.codexFooterSessionId : undefined
+        const observedShort = sameIdentity ? previous.codexFooterShortId : undefined
         session.codexIdentityPane = pane
         session.codexFooterSessionId = observed
-        const id = observed ?? boundCodexId?.(session)
+        session.codexFooterShortId = observedShort
+        const id = observed ?? boundCodexId?.(session) ?? session.agentSessionId
         if (pane && id && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
           session.agentSessionId = id
           codexIds[pane] = id
+        } else if (pane && observedShort) {
+          codexPrefixes[pane] = observedShort
         }
       } else if (session.agentType === 'antigravity') {
         const id = session.agentSessionId ?? boundCodexId?.(session)
@@ -692,7 +719,7 @@ async function pollHost(
         }
       }
     }
-    await captureRemotePaneStatus(sessions, paneKeys, host, sshOptions, timeoutMs, codexIds, agyIds)
+    await captureRemotePaneStatus(sessions, paneKeys, host, sshOptions, timeoutMs, codexIds, agyIds, codexPrefixes)
   }
 
   return {

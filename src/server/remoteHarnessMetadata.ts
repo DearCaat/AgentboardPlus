@@ -191,11 +191,16 @@ def response_from_transcript(path, session_id):
         pass
     return None
 
-def codex_response(pid, session_id):
+def codex_base_and_cwd(pid):
     base = os.environ.get("CODEX_SQLITE_HOME") or os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
-    try:
-        if linux:
-            proc = Path("/proc") / str(pid)
+    proc_cwd = None
+    if linux:
+        proc = Path("/proc") / str(pid)
+        try:
+            proc_cwd = os.readlink(proc / "cwd")
+        except OSError:
+            proc_cwd = None
+        try:
             with (proc / "environ").open("rb") as stream:
                 codex_vars = (b"CODEX_SQLITE_HOME=", b"CODEX_HOME=")
                 values = dict(item.split(b"=", 1) for item in stream.read(1024 * 1024).split(b"\0")
@@ -204,7 +209,118 @@ def codex_response(pid, session_id):
             if configured:
                 base = os.fsdecode(configured)
                 if not Path(base).is_absolute():
-                    base = Path(os.readlink(proc / "cwd")) / base
+                    if not proc_cwd:
+                        return None, proc_cwd
+                    base = str(Path(proc_cwd) / base)
+        except OSError:
+            pass
+    return base, proc_cwd
+
+def active_lock_inodes():
+    inodes = set()
+    if not linux:
+        return inodes
+    try:
+        for line in Path("/proc/locks").read_text(errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 6 or parts[1] == "->":
+                continue
+            dev_inode = parts[5].split(":")
+            if len(dev_inode) == 3 and dev_inode[2].isdigit():
+                inodes.add(int(dev_inode[2]))
+    except OSError:
+        pass
+    return inodes
+
+def resolve_codex_prefix(pid, prefix):
+    if not isinstance(prefix, str) or not re.fullmatch(r"[0-9a-f]{8}", prefix, re.I):
+        return None
+    norm_prefix = prefix.lower()
+    base, proc_cwd = codex_base_and_cwd(pid)
+    if not base:
+        return None
+    try:
+        database = Path(base) / "state_5.sqlite"
+        con = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
+        try:
+            cols = {row[1] for row in con.execute("PRAGMA table_info(threads)").fetchall()}
+            if "id" not in cols:
+                return None
+            has_archived = "archived" in cols
+            has_source = "source" in cols
+            has_cwd = "cwd" in cols
+            select_cols = ["id"]
+            if has_archived:
+                select_cols.append("archived")
+            if has_source:
+                select_cols.append("source")
+            if has_cwd:
+                select_cols.append("cwd")
+            rows = con.execute(
+                f"SELECT {', '.join(select_cols)} FROM threads WHERE id LIKE ?",
+                (norm_prefix + "-%",),
+            ).fetchall()
+        finally:
+            con.close()
+    except (OSError, TypeError, ValueError, sqlite3.Error):
+        return None
+
+    candidates = []
+    for row in rows:
+        tid = row[0]
+        if not isinstance(tid, str) or not uuid.fullmatch(tid) or not tid.lower().startswith(norm_prefix + "-"):
+            continue
+        idx = 1
+        if has_archived:
+            archived = row[idx]
+            idx += 1
+            if archived not in (0, None):
+                continue
+        if has_source:
+            source = row[idx]
+            idx += 1
+            if source == "exec" or (isinstance(source, str) and source.strip().startswith("{")):
+                continue
+        row_cwd = row[idx] if has_cwd else None
+        candidates.append((tid, row_cwd))
+
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0][0]
+
+    lock_dir = Path(base) / "thread-writer-locks"
+    active_inodes = active_lock_inodes() if linux else set()
+    existing = []
+    active_matches = []
+    for cand in candidates:
+        lock_path = lock_dir / f"{cand[0]}.lock"
+        try:
+            st = lock_path.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            existing.append(cand)
+            if active_inodes and st.st_ino in active_inodes:
+                active_matches.append(cand)
+    if active_matches:
+        candidates = active_matches
+    elif existing:
+        candidates = existing
+    if len(candidates) == 1:
+        return candidates[0][0]
+
+    if has_cwd and proc_cwd:
+        cwd_matches = [cand for cand in candidates if cand[1] == proc_cwd]
+        if len(cwd_matches) == 1:
+            return cwd_matches[0][0]
+    return None
+
+def codex_response(pid, session_id):
+    base, _ = codex_base_and_cwd(pid)
+    if not base:
+        return None
+    try:
         database = Path(base) / "state_5.sqlite"
         con = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
         try:
@@ -404,7 +520,8 @@ for pane in panes:
         selected_agy[pane] = (pane_pid, agy_pid, antigravity_home(agy_pid))
 codex_panes = json.loads(sys.argv[2])
 agy_panes = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
-if not selected and not codex_panes and not selected_agy:
+codex_prefixes = json.loads(sys.argv[4]) if len(sys.argv) > 4 else {}
+if not selected and not codex_panes and not selected_agy and not codex_prefixes:
     sys.exit()
 agy_pid_homes = {pid: home for _, pid, home in selected_agy.values()}
 agy_locks_before = agy_locks(agy_pid_homes)
@@ -431,14 +548,10 @@ for pane, item in identities.items():
     if len(owners[item["sessionId"]]) > 1:
         item["sessionId"] = None
         item["lastResponseAt"] = None
-codex_roots = {}
-for pane, session_id in codex_panes.items():
-    if pane not in panes or not isinstance(session_id, str) or not uuid.fullmatch(session_id):
-        continue
-    pane_pid = int(pane.rsplit(":", 1)[1])
+def find_codex_root(pane_pid):
     root = before[0].get(pane_pid)
     if not root or root != after[0].get(pane_pid):
-        continue
+        return None
     pending = [pane_pid]
     roots = []
     while pending:
@@ -451,8 +564,24 @@ for pane, session_id in codex_panes.items():
                 roots.append(pid)
         else:
             pending.extend(before[1].get(pid, ()))
-    if len(roots) == 1:
-        codex_roots[pane] = (roots[0], session_id)
+    return roots[0] if len(roots) == 1 else None
+
+codex_roots = {}
+for pane, session_id in codex_panes.items():
+    if pane not in panes or not isinstance(session_id, str) or not uuid.fullmatch(session_id):
+        continue
+    pane_pid = int(pane.rsplit(":", 1)[1])
+    pid = find_codex_root(pane_pid)
+    if pid:
+        codex_roots[pane] = (pid, session_id)
+codex_prefix_roots = {}
+for pane, prefix in codex_prefixes.items():
+    if pane in codex_panes or pane not in panes or not isinstance(prefix, str) or not re.fullmatch(r"[0-9a-f]{8}", prefix, re.I):
+        continue
+    pane_pid = int(pane.rsplit(":", 1)[1])
+    pid = find_codex_root(pane_pid)
+    if pid:
+        codex_prefix_roots[pane] = (pid, prefix.lower(), resolve_codex_prefix(pid, prefix))
 agy_identities = {}
 for pane, (pane_pid, pid, home) in selected_agy.items():
     if (before[0][pane_pid] == after[0].get(pane_pid)
@@ -476,6 +605,7 @@ for item in agy_identities.values():
 all_pids = (
     {item["pid"] for item in identities.values()}
     | {pid for pid, _ in codex_roots.values()}
+    | {pid for pid, _, _ in codex_prefix_roots.values()}
     | {item["pid"] for item in agy_identities.values()}
 )
 argv_map = read_argv_map(all_pids)
@@ -493,6 +623,21 @@ for pane, (pid, session_id) in codex_roots.items():
         "lastResponseAt": codex_response(pid, session_id),
         "launchFlags": extract_launch_flags("codex", argv_map.get(pid)),
     }
+for pane, (pid, prefix, resolved) in codex_prefix_roots.items():
+    flags = extract_launch_flags("codex", argv_map.get(pid))
+    if resolved:
+        result[pane] = {
+            "sessionId": resolved,
+            "resolvedFromPrefix": prefix,
+            "lastResponseAt": codex_response(pid, resolved),
+            "launchFlags": flags,
+        }
+    else:
+        result[pane] = {
+            "sessionId": None,
+            "lastResponseAt": None,
+            "launchFlags": flags,
+        }
 for pane, item in agy_identities.items():
     if item["sessionId"] and len(agy_owners[item["sessionId"]]) > 1:
         item["sessionId"] = None
@@ -519,11 +664,14 @@ export function remoteHarnessProbeCommand(
   paneKeys: Iterable<string>,
   codexIds: Record<string, string> = {},
   agyIds: Record<string, string> = {},
+  codexPrefixes: Record<string, string> = {},
 ): string {
   const keys = shellQuote(JSON.stringify([...new Set(paneKeys)]))
   return `if command -v python3 >/dev/null 2>&1; then printf '%s\\n' ${shellQuote(marker)}; ` +
-    `tmux -u list-windows -a -F '#{pid}:#{window_id}:#{pane_pid}' | python3 -c ${shellQuote(harnessProbe)} ${keys} ${shellQuote(JSON.stringify(codexIds))} ${shellQuote(JSON.stringify(agyIds))} 2>/dev/null || true; fi`
+    `tmux -u list-windows -a -F '#{pid}:#{window_id}:#{pane_pid}' | python3 -c ${shellQuote(harnessProbe)} ${keys} ${shellQuote(JSON.stringify(codexIds))} ${shellQuote(JSON.stringify(agyIds))} ${shellQuote(JSON.stringify(codexPrefixes))} 2>/dev/null || true; fi`
 }
+
+const fullUuidRe = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
 export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<string, string>, payload: string): void {
   let identities: Record<string, unknown>
@@ -533,15 +681,39 @@ export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<st
     return
   }
   if (!identities || typeof identities !== 'object') return
+
+  const prefixClaimPanes = new Map<string, Set<string>>()
+  for (const session of sessions) {
+    if (session.agentType !== 'codex') continue
+    const pane = paneKeys.get(session.id)
+    if (!pane || !Object.hasOwn(identities, pane)) continue
+    const entry = identities[pane]
+    if (!entry || typeof entry !== 'object') continue
+    const { sessionId, resolvedFromPrefix } = entry as {
+      sessionId?: unknown
+      resolvedFromPrefix?: unknown
+    }
+    if (typeof resolvedFromPrefix === 'string' && typeof sessionId === 'string' && fullUuidRe.test(sessionId)) {
+      const normalizedId = sessionId.toLowerCase()
+      let owners = prefixClaimPanes.get(normalizedId)
+      if (!owners) {
+        owners = new Set()
+        prefixClaimPanes.set(normalizedId, owners)
+      }
+      owners.add(pane)
+    }
+  }
+
   for (const session of sessions) {
     const pane = paneKeys.get(session.id)
     if (!pane || !Object.hasOwn(identities, pane) ||
         (session.agentType && !remoteHarnessTypes.has(session.agentType))) continue
     const entry = identities[pane]
     if (entry !== null && typeof entry !== 'object') continue
-    const { agentType, sessionId, lastResponseAt, launchFlags } = (entry ?? {}) as {
+    const { agentType, sessionId, resolvedFromPrefix, lastResponseAt, launchFlags } = (entry ?? {}) as {
       agentType?: unknown
       sessionId?: unknown
+      resolvedFromPrefix?: unknown
       lastResponseAt?: unknown
       launchFlags?: unknown
     }
@@ -556,12 +728,31 @@ export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<st
         .slice(0, 24)
       session.harnessLaunchFlags = cleaned
     }
-    if (session.agentType === 'codex' && session.agentSessionId !== sessionId) continue
-    if (typeof sessionId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sessionId)) continue
+    const validResponseAt = typeof lastResponseAt === 'string' && Number.isFinite(Date.parse(lastResponseAt))
+      ? lastResponseAt
+      : undefined
+    if (session.agentType === 'codex') {
+      const canAdoptFromPrefix =
+        typeof resolvedFromPrefix === 'string' &&
+        typeof session.codexFooterShortId === 'string' &&
+        resolvedFromPrefix.toLowerCase() === session.codexFooterShortId.toLowerCase() &&
+        typeof sessionId === 'string' &&
+        fullUuidRe.test(sessionId) &&
+        sessionId.toLowerCase().startsWith(resolvedFromPrefix.toLowerCase() + '-') &&
+        (prefixClaimPanes.get(sessionId.toLowerCase())?.size ?? 0) <= 1
+      if (canAdoptFromPrefix) {
+        session.codexFooterSessionId = sessionId
+        session.agentSessionId = sessionId
+        session.lastResponseAt = validResponseAt
+        continue
+      }
+      if (session.agentSessionId !== sessionId) continue
+    }
+    if (typeof sessionId !== 'string' || !fullUuidRe.test(sessionId)) continue
     const changed = session.agentSessionId !== sessionId
     session.agentSessionId = sessionId
-    if (typeof lastResponseAt === 'string' && Number.isFinite(Date.parse(lastResponseAt))) {
-      session.lastResponseAt = lastResponseAt
+    if (validResponseAt) {
+      session.lastResponseAt = validResponseAt
     } else if (changed) {
       session.lastResponseAt = undefined
     }

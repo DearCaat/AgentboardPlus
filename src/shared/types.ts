@@ -61,6 +61,7 @@ export interface Session {
   remoteTmuxIdentity?: string
   /** Server-only observation of the current Codex footer. */
   codexFooterSessionId?: string
+  codexFooterShortId?: string
   codexIdentityPane?: string
   // tmux window identity captured during enumeration: the @agentboard-*
   // window options plus the server pid (incarnation marker for the catalog's

@@ -1,9 +1,9 @@
 /** Wire projections prevent detail collections from leaking through lifecycle paths. */
 import type { AgentSession, ServerMessage, Session } from '../shared/types'
 
-export function sessionSummary<T extends Session | AgentSession>(row: T): Omit<T, 'media' | 'boardGrantId' | 'remoteTmuxIdentity' | 'codexFooterSessionId' | 'codexIdentityPane'> {
-  const { media: _detail, boardGrantId: _grant, remoteTmuxIdentity: _identity, codexFooterSessionId: _footer, codexIdentityPane: _pane, ...summary } = row as T &
-    Pick<Session, 'boardGrantId' | 'remoteTmuxIdentity' | 'codexFooterSessionId' | 'codexIdentityPane'>
+export function sessionSummary<T extends Session | AgentSession>(row: T): Omit<T, 'media' | 'boardGrantId' | 'remoteTmuxIdentity' | 'codexFooterSessionId' | 'codexFooterShortId' | 'codexIdentityPane'> {
+  const { media: _detail, boardGrantId: _grant, remoteTmuxIdentity: _identity, codexFooterSessionId: _footer, codexFooterShortId: _shortFooter, codexIdentityPane: _pane, ...summary } = row as T &
+    Pick<Session, 'boardGrantId' | 'remoteTmuxIdentity' | 'codexFooterSessionId' | 'codexFooterShortId' | 'codexIdentityPane'>
   // The sidebar displays a preview, never an entire user prompt.
   if (summary.lastUserMessage) summary.lastUserMessage = summary.lastUserMessage.slice(0, 250)
   return summary

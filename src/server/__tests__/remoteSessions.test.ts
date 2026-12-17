@@ -120,6 +120,164 @@ test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
 )
 
 test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
+  'resolves Codex 8-char footer prefix via state_5.sqlite filtering, writer locks, and cwd',
+  async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agentboard-codex-prefix-'))
+    const cwdA = join(baseDir, 'ws-a')
+    const cwdB = join(baseDir, 'ws-b')
+    const locksDir = join(baseDir, 'thread-writer-locks')
+    mkdirSync(cwdA, { recursive: true })
+    mkdirSync(cwdB, { recursive: true })
+    mkdirSync(locksDir, { recursive: true })
+    const codexBin = join(baseDir, 'codex')
+    symlinkSync(Bun.which('python3')!, codexBin)
+
+    const prefix = '01a27a71'
+    const idVscode = `${prefix}-bcf9-7692-ac1e-4eeef74eed91`
+    const idArchived = `${prefix}-0000-7692-ac1e-4eeef74eed92`
+    const idExec = `${prefix}-0000-7692-ac1e-4eeef74eed93`
+    const idSubagent = `${prefix}-0000-7692-ac1e-4eeef74eed94`
+    const reply = '2026-12-01T10:00:00.000Z'
+
+    const rolloutVscode = join(baseDir, `rollout-${idVscode}.jsonl`)
+    writeFileSync(
+      rolloutVscode,
+      JSON.stringify({
+        timestamp: reply,
+        type: 'response_item',
+        payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'ok' }] },
+      }) + '\n',
+    )
+
+    const db = new Database(join(baseDir, 'state_5.sqlite'))
+    db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER, source TEXT, cwd TEXT)')
+    const insert = db.query('INSERT INTO threads (id, rollout_path, archived, source, cwd) VALUES (?, ?, ?, ?, ?)')
+    insert.run(idVscode, rolloutVscode, 0, 'vscode', cwdA)
+    insert.run(idArchived, rolloutVscode, 1, 'cli', cwdA)
+    insert.run(idExec, rolloutVscode, 0, 'exec', cwdA)
+    insert.run(idSubagent, rolloutVscode, 0, '{"subagent":{"thread_spawn":{"parent_thread_id":"x","depth":1}}}', cwdA)
+    db.close()
+
+    const proc1 = Bun.spawn([codexBin, '-c', 'import sys, time; print("ready", flush=True); time.sleep(30)', '--yolo'], {
+      cwd: cwdA,
+      stdout: 'pipe',
+      stderr: 'ignore',
+      env: { ...process.env, CODEX_HOME: baseDir, CODEX_SQLITE_HOME: baseDir },
+    })
+    try {
+      const reader = proc1.stdout.getReader()
+      await reader.read()
+      reader.releaseLock()
+      const pane1 = `200:@1:${proc1.pid}`
+      const cmd1 = "tmux() { printf '%s\\n' '" + pane1 + "'; }; " +
+        remoteHarnessProbeCommand('codex-prefix-1', [pane1], {}, {}, { [pane1]: prefix })
+      const res1 = Bun.spawnSync(['sh', '-c', cmd1], { stdout: 'pipe', stderr: 'pipe' })
+      expect(res1.exitCode).toBe(0)
+      expect(JSON.parse(res1.stdout.toString().split('\n')[1])).toEqual({
+        [pane1]: {
+          sessionId: idVscode,
+          resolvedFromPrefix: prefix,
+          lastResponseAt: reply,
+          launchFlags: ['--yolo'],
+        },
+      })
+
+      // Add a second live CLI candidate with a different cwd (cwdB) and test lock-file + cwd disambiguation
+      const prefix2 = '01b27a72'
+      const idLockActive = `${prefix2}-1111-7692-ac1e-4eeef74eed01`
+      const idLockStale = `${prefix2}-2222-7692-ac1e-4eeef74eed02`
+      const db2 = new Database(join(baseDir, 'state_5.sqlite'))
+      const ins2 = db2.query('INSERT INTO threads (id, rollout_path, archived, source, cwd) VALUES (?, ?, ?, ?, ?)')
+      ins2.run(idLockActive, join(baseDir, `rollout-${idLockActive}.jsonl`), 0, 'cli', cwdA)
+      ins2.run(idLockStale, join(baseDir, `rollout-${idLockStale}.jsonl`), 0, 'cli', cwdA)
+      db2.close()
+
+      const activeLock = join(locksDir, `${idLockActive}.lock`)
+      const staleLock = join(locksDir, `${idLockStale}.lock`)
+      writeFileSync(staleLock, '')
+
+      const procLock = Bun.spawn([
+        codexBin,
+        '-c',
+        'import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR); fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); print("ready", flush=True); time.sleep(30)',
+        activeLock,
+      ], {
+        cwd: cwdA,
+        stdout: 'pipe',
+        stderr: 'ignore',
+        env: { ...process.env, CODEX_HOME: baseDir, CODEX_SQLITE_HOME: baseDir },
+      })
+      try {
+        const lockReader = procLock.stdout.getReader()
+        await lockReader.read()
+        lockReader.releaseLock()
+        const paneLock = `200:@2:${procLock.pid}`
+        const cmdLock = "tmux() { printf '%s\\n' '" + paneLock + "'; }; " +
+          remoteHarnessProbeCommand('codex-prefix-lock', [paneLock], {}, {}, { [paneLock]: prefix2 })
+        const resLock = Bun.spawnSync(['sh', '-c', cmdLock], { stdout: 'pipe', stderr: 'pipe' })
+        expect(resLock.exitCode).toBe(0)
+        expect(JSON.parse(resLock.stdout.toString().split('\n')[1])).toEqual({
+          [paneLock]: {
+            sessionId: idLockActive,
+            resolvedFromPrefix: prefix2,
+            lastResponseAt: null,
+            launchFlags: [],
+          },
+        })
+      } finally {
+        procLock.kill()
+        await procLock.exited
+      }
+
+      // Without lock files, disambiguate by cwd and return null when truly ambiguous
+      const prefix3 = '01c27a73'
+      const idCwdA = `${prefix3}-1111-7692-ac1e-4eeef74eed03`
+      const idCwdB = `${prefix3}-2222-7692-ac1e-4eeef74eed04`
+      const prefix4 = '01d27a74'
+      const idAmb1 = `${prefix4}-1111-7692-ac1e-4eeef74eed05`
+      const idAmb2 = `${prefix4}-2222-7692-ac1e-4eeef74eed06`
+      const db3 = new Database(join(baseDir, 'state_5.sqlite'))
+      const ins3 = db3.query('INSERT INTO threads (id, rollout_path, archived, source, cwd) VALUES (?, ?, ?, ?, ?)')
+      ins3.run(idCwdA, join(baseDir, `rollout-${idCwdA}.jsonl`), 0, 'cli', cwdA)
+      ins3.run(idCwdB, join(baseDir, `rollout-${idCwdB}.jsonl`), 0, 'cli', cwdB)
+      ins3.run(idAmb1, join(baseDir, `rollout-${idAmb1}.jsonl`), 0, 'cli', cwdA)
+      ins3.run(idAmb2, join(baseDir, `rollout-${idAmb2}.jsonl`), 0, 'cli', cwdA)
+      db3.close()
+
+      const cmdCwd = "tmux() { printf '%s\\n' '" + pane1 + "'; }; " +
+        remoteHarnessProbeCommand('codex-prefix-cwd', [pane1], {}, {}, { [pane1]: prefix3 })
+      const resCwd = Bun.spawnSync(['sh', '-c', cmdCwd], { stdout: 'pipe', stderr: 'pipe' })
+      expect(resCwd.exitCode).toBe(0)
+      expect(JSON.parse(resCwd.stdout.toString().split('\n')[1])).toEqual({
+        [pane1]: {
+          sessionId: idCwdA,
+          resolvedFromPrefix: prefix3,
+          lastResponseAt: null,
+          launchFlags: ['--yolo'],
+        },
+      })
+
+      const cmdAmb = "tmux() { printf '%s\\n' '" + pane1 + "'; }; " +
+        remoteHarnessProbeCommand('codex-prefix-amb', [pane1], {}, {}, { [pane1]: prefix4 })
+      const resAmb = Bun.spawnSync(['sh', '-c', cmdAmb], { stdout: 'pipe', stderr: 'pipe' })
+      expect(resAmb.exitCode).toBe(0)
+      expect(JSON.parse(resAmb.stdout.toString().split('\n')[1])).toEqual({
+        [pane1]: {
+          sessionId: null,
+          lastResponseAt: null,
+          launchFlags: ['--yolo'],
+        },
+      })
+    } finally {
+      proc1.kill()
+      await proc1.exited
+      rmSync(baseDir, { recursive: true, force: true })
+    }
+  },
+)
+
+
+test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
   'discovers Antigravity session ID and lastResponseAt from presence lock and transcript',
   async () => {
     const home = mkdtempSync(join(tmpdir(), 'agentboard-agy-probe-'))
@@ -313,6 +471,31 @@ describe('parseTmuxWindows', () => {
 
     expect(sessions[2].command).toBe('bash')
     expect(sessions[2].agentType).toBeUndefined()
+  })
+
+  test('unwraps ${SHELL:-/bin/sh} -lic wait-loop pane_start_command to extract Codex agentType and agentSessionId', () => {
+    const startCommand =
+      "\"${SHELL:-/bin/sh}\" -lic 'PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; _w=0; while ! command -v '\\''codex'\\'' >/dev/null 2>&1 && [ $_w -lt 90 ]; do [ $_w -eq 0 ] && printf \"[agentboard] Waiting for %s...\\n\" '\\''codex'\\''; sleep 2; hash -r 2>/dev/null || true; _w=$((_w+1)); done; codex resume 01a27a71-bcf9-7692-ac1e-4eeef74eed91'; exec \"${SHELL:-/bin/sh}\" -l"
+    const output =
+      windowLine(['test', '0', '@0', 'test', '/app', '1706745600', '1706745000', startCommand]) +
+      joinTmuxFields(['', 'codex', '217'])
+    const sessions = parseTmuxWindows('remote-host', output, defaultPrefix, noPrefixes)
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0].agentType).toBe('codex')
+    expect(sessions[0].agentSessionId).toBe('01a27a71-bcf9-7692-ac1e-4eeef74eed91')
+  })
+
+
+  test('unwraps outer-quoted remote RAW pane_start_command with \\$ and \\" escapes', () => {
+    const rawStartCmd =
+      "\"\\\"\\${SHELL:-/bin/sh}\\\" -lic 'PATH=\\\"\\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:\\$PATH\\\"; _w=0; while ! command -v codex >/dev/null 2>&1 && [ \\$_w -lt 90 ]; do [ \\$_w -eq 0 ] && printf \\\"[agentboard] Waiting for %s...\\\\n\\\" codex; sleep 2; hash -r 2>/dev/null || true; _w=$((_w+1)); done; codex resume 01a27a71-bcf9-7692-ac1e-4eeef74eed91'; exec \\\"\\${SHELL:-/bin/sh}\\\" -l\""
+    const output =
+      windowLine(['test', '0', '@0', 'test', '/app', '1706745600', '1706745000', rawStartCmd]) +
+      joinTmuxFields(['', 'codex', '217'])
+    const sessions = parseTmuxWindows('remote-host', output, defaultPrefix, noPrefixes)
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0].agentType).toBe('codex')
+    expect(sessions[0].agentSessionId).toBe('01a27a71-bcf9-7692-ac1e-4eeef74eed91')
   })
 
   test('unwraps double-quoted pane_start_command from tmux', () => {
@@ -1294,5 +1477,77 @@ describe('applyRemoteHarnessMetadata', () => {
       '1954:@1:6001': { agentType: 'antigravity', sessionId: null, launchFlags: [] },
     }))
     expect(session.harnessLaunchFlags).toEqual([])
+  })
+
+  test('adopts Codex resolvedFromPrefix when matching short ID and blocks cross-pane duplicates or mismatches', () => {
+    const validId = '01a27a71-bcf9-7692-ac1e-4eeef74eed91'
+    const responseAt = '2026-12-01T12:00:00Z'
+    const okSession = makeSession({
+      id: 'remote:remote-host:work:@1',
+      agentType: 'codex',
+      codexFooterShortId: '01a27a71',
+    })
+    const mismatchSession = makeSession({
+      id: 'remote:remote-host:work:@2',
+      tmuxWindow: 'work:@2',
+      agentType: 'codex',
+      codexFooterShortId: '01a27a72',
+    })
+    const paneKeys = new Map([
+      [okSession.id, '1954:@1:7001'],
+      [mismatchSession.id, '1954:@2:7002'],
+    ])
+
+    applyRemoteHarnessMetadata(
+      [okSession, mismatchSession],
+      paneKeys,
+      JSON.stringify({
+        '1954:@1:7001': {
+          sessionId: validId,
+          resolvedFromPrefix: '01a27a71',
+          lastResponseAt: responseAt,
+          launchFlags: ['--yolo'],
+        },
+        '1954:@2:7002': {
+          sessionId: validId,
+          resolvedFromPrefix: '01a27a71',
+          lastResponseAt: responseAt,
+          launchFlags: ['--full-auto'],
+        },
+      }),
+    )
+
+    // Cross-pane duplicate resolvedFromPrefix claim must be ignored on both panes
+    expect(okSession.agentSessionId).toBeUndefined()
+    expect(okSession.codexFooterSessionId).toBeUndefined()
+    expect(okSession.harnessLaunchFlags).toEqual(['--yolo'])
+    expect(mismatchSession.agentSessionId).toBeUndefined()
+    expect(mismatchSession.harnessLaunchFlags).toEqual(['--full-auto'])
+
+    // Single unique claim matching codexFooterShortId is adopted
+    applyRemoteHarnessMetadata(
+      [okSession, mismatchSession],
+      paneKeys,
+      JSON.stringify({
+        '1954:@1:7001': {
+          sessionId: validId,
+          resolvedFromPrefix: '01a27a71',
+          lastResponseAt: responseAt,
+          launchFlags: ['--yolo'],
+        },
+        '1954:@2:7002': {
+          sessionId: '01a27a99-1111-7692-ac1e-4eeef74eed99',
+          resolvedFromPrefix: '01a27a72',
+          launchFlags: ['--full-auto'],
+        },
+      }),
+    )
+
+    expect(okSession.agentSessionId).toBe(validId)
+    expect(okSession.codexFooterSessionId).toBe(validId)
+    expect(okSession.lastResponseAt).toBe(responseAt)
+    // Prefix mismatch (01a27a99 does not start with 01a27a72-) must not be adopted
+    expect(mismatchSession.agentSessionId).toBeUndefined()
+    expect(mismatchSession.codexFooterSessionId).toBeUndefined()
   })
 })

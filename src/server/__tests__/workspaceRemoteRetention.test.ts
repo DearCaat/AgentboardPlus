@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { AgentType, Session } from '../../shared/types'
 import {
   buildRemoteResumeCommand,
@@ -22,8 +25,7 @@ const SHELL_LAUNCH_PREFIX = '"${SHELL:-/bin/sh}" -lic'
 
 function wrapExpected(resumeCmd: string): string {
   const exe = resumeCmd.trim().split(/\s+/, 1)[0] ?? ''
-  const waitLoop = `_w=0; while ! command -v ${exe} >/dev/null 2>&1 && [ $_w -lt 90 ]; do [ $_w -eq 0 ] && printf "[agentboard] Waiting for %s...\\n" ${exe}; sleep 2; hash -r 2>/dev/null || true; _w=$((_w+1)); done`
-  const inner = `${PATH_EXPORT}; ${waitLoop}; ${resumeCmd}`
+  const inner = `${PATH_EXPORT}; _ab_run() { ${resumeCmd}; }; _t0=$(date +%s); _dl=$((_t0+180)); while ! command -v ${exe} >/dev/null 2>&1 && [ "$(date +%s)" -lt "$_dl" ]; do [ -z "\${_w:-}" ] && { printf "[agentboard] Waiting for %s...\\n" ${exe}; _w=1; }; sleep 2 || exit 130; hash -r 2>/dev/null || true; done; _a=0; while :; do _s=$(date +%s); _rc=0; _ab_run || _rc=$?; [ "$_rc" -eq 0 ] || [ "$_rc" -eq 130 ] || [ "$_rc" -eq 143 ] && break; _n=$(date +%s); [ $((_n-_s)) -ge 15 ] && [ "$_rc" -ne 78 ] && break; _a=$((_a+1)); [ "$_a" -ge 30 ] || [ "$_n" -ge "$_dl" ] && break; printf "[agentboard] %s exited (%s) during startup; retrying (%s/30)...\\n" ${exe} "$_rc" "$_a"; sleep 3 || exit 130; hash -r 2>/dev/null || true; done; exit "$_rc"`
   const quoted = `'${inner.replace(/'/g, "'\\''")}'`
   return `${SHELL_LAUNCH_PREFIX} ${quoted}; ${FALLBACK_SHELL}`
 }
@@ -490,6 +492,124 @@ describe('canAutoResumeRecord & buildRemoteResumeCommand', () => {
     expect(upgradedFromLegacy.command.match(/-lic /g)).toHaveLength(1)
     expect(upgradedFromLegacy.command.match(/while ! command -v /g)).toHaveLength(1)
     expect(upgradedFromLegacy.command.match(/; exec /g)).toHaveLength(1)
+  })
+
+  test('retries when Claude wrapper exits early with "Claude version is not restored yet"', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agentboard-claude-retry-'))
+    const binDir = join(tempRoot, '.local', 'bin')
+    mkdirSync(binDir, { recursive: true })
+    const counterFile = join(tempRoot, 'attempts')
+    const markerFile = join(tempRoot, 'marker')
+    const mockClaude = join(binDir, 'claude')
+    writeFileSync(
+      mockClaude,
+      [
+        '#!/bin/sh',
+        'count=0',
+        `if [ -f "${counterFile}" ]; then count=$(cat "${counterFile}"); fi`,
+        'count=$((count + 1))',
+        `printf "%s" "$count" > "${counterFile}"`,
+        'if [ "$count" -eq 1 ]; then',
+        '  printf "Claude version is not restored yet. See /tmp/h100-wsl-bridge/runtime-init.log.\n" >&2',
+        '  exit 1',
+        'fi',
+        `printf "%s" "$*" > "${markerFile}"`,
+        'exit 0',
+      ].join('\n') + '\n',
+    )
+    chmodSync(mockClaude, 0o755)
+    try {
+      const sessionId = '0e39f319-e209-408f-af67-e43ebec103fc'
+      const built = buildRemoteResumeCommand(
+        {
+          agentType: 'claude',
+          agentSessionId: sessionId,
+          command: FALLBACK_SHELL,
+          harnessLaunchFlags: ['--dangerously-skip-permissions'],
+          tmuxName: 'uni_1',
+        },
+        templateFor,
+        '',
+        BASE_TMUX,
+      )
+      const result = Bun.spawnSync(['/bin/sh', '-c', built.command], {
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: {
+          ...process.env,
+          HOME: tempRoot,
+          SHELL: '/bin/sh',
+          PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+        },
+      })
+      expect(result.exitCode).toBe(0)
+      expect(readFileSync(counterFile, 'utf8')).toBe('2')
+      expect(readFileSync(markerFile, 'utf8')).toContain(`--resume ${sessionId}`)
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('does not retry when harness exits 0 or 130 (SIGINT)', () => {
+    for (const code of [0, 130]) {
+      const tempRoot = mkdtempSync(join(tmpdir(), `agentboard-claude-noretry-${code}-`))
+      const binDir = join(tempRoot, '.local', 'bin')
+      mkdirSync(binDir, { recursive: true })
+      const counterFile = join(tempRoot, 'attempts')
+      const mockClaude = join(binDir, 'claude')
+      writeFileSync(
+        mockClaude,
+        `#!/bin/sh\ncount=$(cat "${counterFile}" 2>/dev/null || echo 0)\ncount=$((count + 1))\necho "$count" > "${counterFile}"\nexit ${code}\n`,
+      )
+      chmodSync(mockClaude, 0o755)
+      try {
+        const built = buildRemoteResumeCommand(
+          {
+            agentType: 'claude',
+            agentSessionId: '11111111-1111-1111-1111-111111111111',
+            command: 'claude --resume 00000000-0000-0000-0000-000000000000',
+            tmuxName: 'work',
+          },
+          templateFor,
+          '',
+          BASE_TMUX,
+        )
+        const result = Bun.spawnSync(['/bin/sh', '-c', built.command], {
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: {
+            ...process.env,
+            HOME: tempRoot,
+            SHELL: '/bin/sh',
+            PATH: `${binDir}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+          },
+        })
+        expect(result.exitCode).toBe(code)
+        expect(readFileSync(counterFile, 'utf8').trim()).toBe('1')
+      } finally {
+        rmSync(tempRoot, { recursive: true, force: true })
+      }
+    }
+  })
+
+  test('stripTrailingShellFallback extracts flags idempotently from old _w=0 wait-loop format too', () => {
+    const oldWaitLoopWrapped =
+      `${SHELL_LAUNCH_PREFIX} '${PATH_EXPORT}; _w=0; while ! command -v claude >/dev/null 2>&1 && [ $_w -lt 90 ]; do sleep 2; _w=$((_w+1)); done; claude --dangerously-skip-permissions --model opus --resume 00000000-0000-0000-0000-000000000000'; ${FALLBACK_SHELL}`
+    const upgraded = buildRemoteResumeCommand(
+      {
+        agentType: 'claude',
+        agentSessionId: '11111111-1111-1111-1111-111111111111',
+        command: oldWaitLoopWrapped,
+        tmuxName: 'work',
+      },
+      templateFor,
+      FALLBACK_SHELL,
+      BASE_TMUX,
+    )
+    expect(upgraded).toEqual({
+      command: wrapExpected('claude --dangerously-skip-permissions --model opus --resume 11111111-1111-1111-1111-111111111111'),
+      isResume: true,
+    })
   })
 })
 
