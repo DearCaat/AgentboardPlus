@@ -191,8 +191,9 @@ def response_from_transcript(path, session_id):
         pass
     return None
 
-def codex_base_and_cwd(pid):
-    base = os.environ.get("CODEX_SQLITE_HOME") or os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
+def codex_dirs_and_cwd(pid):
+    sqlite_base = os.environ.get("CODEX_SQLITE_HOME") or os.environ.get("CODEX_HOME") or str(Path.home() / ".codex")
+    codex_home = os.environ.get("CODEX_HOME") or sqlite_base
     proc_cwd = None
     if linux:
         proc = Path("/proc") / str(pid)
@@ -205,16 +206,47 @@ def codex_base_and_cwd(pid):
                 codex_vars = (b"CODEX_SQLITE_HOME=", b"CODEX_HOME=")
                 values = dict(item.split(b"=", 1) for item in stream.read(1024 * 1024).split(b"\0")
                               if item.startswith(codex_vars))
-            configured = values.get(b"CODEX_SQLITE_HOME") or values.get(b"CODEX_HOME")
-            if configured:
-                base = os.fsdecode(configured)
-                if not Path(base).is_absolute():
+            def resolve_dir(raw):
+                if not raw:
+                    return None
+                path_str = os.fsdecode(raw)
+                if not Path(path_str).is_absolute():
                     if not proc_cwd:
-                        return None, proc_cwd
-                    base = str(Path(proc_cwd) / base)
+                        return False
+                    path_str = str(Path(proc_cwd) / path_str)
+                return path_str
+            resolved_sqlite = resolve_dir(values.get(b"CODEX_SQLITE_HOME"))
+            resolved_home = resolve_dir(values.get(b"CODEX_HOME"))
+            if resolved_sqlite is False or resolved_home is False:
+                return None, [], proc_cwd
+            if resolved_sqlite or resolved_home:
+                sqlite_base = resolved_sqlite or resolved_home
+                codex_home = resolved_home or sqlite_base
         except OSError:
             pass
-    return base, proc_cwd
+    artifact_dirs = []
+    for d in (codex_home, sqlite_base):
+        if d and d not in artifact_dirs:
+            artifact_dirs.append(d)
+    return sqlite_base, artifact_dirs, proc_cwd
+
+def latest_versioned_sqlite(base_dir, stem, default_ver):
+    best_ver = -1
+    best_path = None
+    pattern = re.compile(rf"^{stem}_(\d+)\.sqlite$")
+    try:
+        with os.scandir(base_dir) as entries:
+            for entry in entries:
+                match = pattern.match(entry.name)
+                if not match:
+                    continue
+                ver = int(match.group(1))
+                if ver > best_ver:
+                    best_ver = ver
+                    best_path = Path(entry.path)
+    except OSError:
+        pass
+    return best_path or (Path(base_dir) / f"{stem}_{default_ver}.sqlite")
 
 def active_lock_inodes():
     inodes = set()
@@ -232,96 +264,211 @@ def active_lock_inodes():
         pass
     return inodes
 
-def resolve_codex_prefix(pid, prefix):
-    if not isinstance(prefix, str) or not re.fullmatch(r"[0-9a-f]{8}", prefix, re.I):
-        return None
-    norm_prefix = prefix.lower()
-    base, proc_cwd = codex_base_and_cwd(pid)
-    if not base:
-        return None
+def scan_codex_artifacts(artifact_dirs, norm_prefix, active_inodes):
+    prefix_dash = norm_prefix + "-"
+    tui_ref_ids = set()
+    snapshot_ids = set()
+    existing_lock_ids = set()
+    active_lock_ids = set()
+    for root in artifact_dirs:
+        root_path = Path(root)
+        for subdir, mode in (
+            ("tui-thread-reference-capabilities", "ref"),
+            ("shell_snapshots", "snap"),
+            ("thread-writer-locks", "lock"),
+        ):
+            target_dir = root_path / subdir
+            try:
+                with os.scandir(target_dir) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if not name.lower().startswith(prefix_dash):
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=True)
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                        if mode == "ref":
+                            if uuid.fullmatch(name):
+                                tui_ref_ids.add(name.lower())
+                        elif mode == "snap":
+                            if name.endswith(".sh"):
+                                head = name.split(".", 1)[0]
+                                if uuid.fullmatch(head):
+                                    snapshot_ids.add(head.lower())
+                        elif mode == "lock":
+                            match = uuid_lock.match(name)
+                            if match:
+                                tid = match.group(1).lower()
+                                existing_lock_ids.add(tid)
+                                if active_inodes and st.st_ino in active_inodes:
+                                    active_lock_ids.add(tid)
+            except OSError:
+                continue
+    return tui_ref_ids, snapshot_ids, existing_lock_ids, active_lock_ids
+
+def query_logs_tui_threads(sqlite_base, norm_prefix):
+    found = set()
+    database = latest_versioned_sqlite(sqlite_base, "logs", 2)
+    if not database.is_file():
+        return found
     try:
-        database = Path(base) / "state_5.sqlite"
         con = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
         try:
-            cols = {row[1] for row in con.execute("PRAGMA table_info(threads)").fetchall()}
-            if "id" not in cols:
-                return None
-            has_archived = "archived" in cols
-            has_source = "source" in cols
-            has_cwd = "cwd" in cols
-            select_cols = ["id"]
-            if has_archived:
-                select_cols.append("archived")
-            if has_source:
-                select_cols.append("source")
-            if has_cwd:
-                select_cols.append("cwd")
+            cols = {row[1] for row in con.execute("PRAGMA table_info(logs)").fetchall()}
+            if "thread_id" not in cols or "feedback_log_body" not in cols:
+                return found
             rows = con.execute(
-                f"SELECT {', '.join(select_cols)} FROM threads WHERE id LIKE ?",
-                (norm_prefix + "-%",),
+                "SELECT DISTINCT thread_id FROM logs "
+                "WHERE thread_id >= ? AND thread_id < ? "
+                "AND feedback_log_body LIKE ? LIMIT 10",
+                (norm_prefix + "-", norm_prefix + ".", "%codex-tui%"),
             ).fetchall()
         finally:
             con.close()
     except (OSError, TypeError, ValueError, sqlite3.Error):
-        return None
-
-    candidates = []
+        return found
     for row in rows:
         tid = row[0]
-        if not isinstance(tid, str) or not uuid.fullmatch(tid) or not tid.lower().startswith(norm_prefix + "-"):
-            continue
-        idx = 1
-        if has_archived:
-            archived = row[idx]
-            idx += 1
-            if archived not in (0, None):
-                continue
-        if has_source:
-            source = row[idx]
-            idx += 1
-            if source == "exec" or (isinstance(source, str) and source.strip().startswith("{")):
-                continue
-        row_cwd = row[idx] if has_cwd else None
-        candidates.append((tid, row_cwd))
+        if isinstance(tid, str) and uuid.fullmatch(tid) and tid.lower().startswith(norm_prefix + "-"):
+            found.add(tid.lower())
+    return found
 
-    if not candidates:
+def resolve_codex_prefix(pid, prefix):
+    if not isinstance(prefix, str) or not re.fullmatch(r"[0-9a-f]{8}", prefix, re.I):
         return None
-    if len(candidates) == 1:
-        return candidates[0][0]
-
-    lock_dir = Path(base) / "thread-writer-locks"
-    active_inodes = active_lock_inodes() if linux else set()
-    existing = []
-    active_matches = []
-    for cand in candidates:
-        lock_path = lock_dir / f"{cand[0]}.lock"
+    norm_prefix = prefix.lower()
+    sqlite_base, artifact_dirs, proc_cwd = codex_dirs_and_cwd(pid)
+    if not sqlite_base:
+        return None
+    candidates = []
+    excluded_ids = set()
+    has_cwd = False
+    database = latest_versioned_sqlite(sqlite_base, "state", 5)
+    if database.is_file():
         try:
-            st = lock_path.stat()
-        except OSError:
-            continue
-        if stat.S_ISREG(st.st_mode):
-            existing.append(cand)
-            if active_inodes and st.st_ino in active_inodes:
-                active_matches.append(cand)
-    if active_matches:
-        candidates = active_matches
-    elif existing:
-        candidates = existing
+            con = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
+            try:
+                cols = {row[1] for row in con.execute("PRAGMA table_info(threads)").fetchall()}
+                if "id" in cols:
+                    has_archived = "archived" in cols
+                    has_source = "source" in cols
+                    has_cwd = "cwd" in cols
+                    select_cols = ["id"]
+                    if has_archived:
+                        select_cols.append("archived")
+                    if has_source:
+                        select_cols.append("source")
+                    if has_cwd:
+                        select_cols.append("cwd")
+                    rows = con.execute(
+                        f"SELECT {', '.join(select_cols)} FROM threads WHERE id LIKE ?",
+                        (norm_prefix + "-%",),
+                    ).fetchall()
+                else:
+                    rows = []
+            finally:
+                con.close()
+        except (OSError, TypeError, ValueError, sqlite3.Error):
+            rows = []
+        for row in rows:
+            tid = row[0]
+            if not isinstance(tid, str) or not uuid.fullmatch(tid) or not tid.lower().startswith(norm_prefix + "-"):
+                continue
+            idx = 1
+            excluded = False
+            if has_archived:
+                archived = row[idx]
+                idx += 1
+                if archived not in (0, None):
+                    excluded = True
+            if has_source:
+                source = row[idx]
+                idx += 1
+                if source == "exec" or (isinstance(source, str) and source.strip().startswith("{")):
+                    excluded = True
+            if excluded:
+                excluded_ids.add(tid.lower())
+                continue
+            row_cwd = row[idx] if has_cwd else None
+            candidates.append((tid, row_cwd))
+
     if len(candidates) == 1:
         return candidates[0][0]
 
-    if has_cwd and proc_cwd:
-        cwd_matches = [cand for cand in candidates if cand[1] == proc_cwd]
-        if len(cwd_matches) == 1:
-            return cwd_matches[0][0]
+    active_inodes = active_lock_inodes() if linux else set()
+    tui_ref_ids, snapshot_ids, existing_lock_ids, active_lock_ids = scan_codex_artifacts(
+        artifact_dirs, norm_prefix, active_inodes
+    )
+    tui_ids = (tui_ref_ids | snapshot_ids) - excluded_ids
+
+    if len(candidates) > 1:
+        active_matches = [cand for cand in candidates if cand[0].lower() in active_lock_ids]
+        existing_matches = [cand for cand in candidates if cand[0].lower() in existing_lock_ids]
+        if active_matches:
+            candidates = active_matches
+        elif existing_matches:
+            candidates = existing_matches
+        if len(candidates) == 1:
+            return candidates[0][0]
+
+        tui_matches = [cand for cand in candidates if cand[0].lower() in tui_ids]
+        if tui_matches:
+            candidates = tui_matches
+        if len(candidates) == 1:
+            return candidates[0][0]
+
+        if has_cwd and proc_cwd:
+            cwd_matches = [cand for cand in candidates if cand[1] == proc_cwd]
+            if len(cwd_matches) == 1:
+                return cwd_matches[0][0]
+        return None
+
+    # Pre-materialized fallback: Codex 0.178+/0.179+ defers writing state_5.sqlite
+    # and rollout JSONL until the first turn or idle shutdown.
+    effective_locks = (active_lock_ids if active_lock_ids else existing_lock_ids) - excluded_ids
+    if tui_ids:
+        if effective_locks:
+            matched = tui_ids & effective_locks
+            if len(matched) == 1:
+                return next(iter(matched))
+            if len(matched) > 1:
+                return None
+        else:
+            if len(tui_ids) == 1:
+                return next(iter(tui_ids))
+            return None
+
+    logs_tui_ids = query_logs_tui_threads(sqlite_base, norm_prefix) - excluded_ids
+    if logs_tui_ids:
+        if effective_locks:
+            matched = logs_tui_ids & effective_locks
+            if len(matched) == 1:
+                return next(iter(matched))
+            if len(matched) > 1:
+                return None
+        else:
+            if len(logs_tui_ids) == 1:
+                return next(iter(logs_tui_ids))
+            return None
+
+    strict_locks = (
+        (active_lock_ids - excluded_ids)
+        if (linux and active_inodes)
+        else (existing_lock_ids - excluded_ids)
+    )
+    if len(strict_locks) == 1:
+        return next(iter(strict_locks))
     return None
 
 def codex_response(pid, session_id):
-    base, _ = codex_base_and_cwd(pid)
-    if not base:
+    sqlite_base, _, _ = codex_dirs_and_cwd(pid)
+    if not sqlite_base:
         return None
     try:
-        database = Path(base) / "state_5.sqlite"
+        database = latest_versioned_sqlite(sqlite_base, "state", 5)
         con = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
         try:
             row = con.execute("SELECT rollout_path FROM threads WHERE id = ?", (session_id,)).fetchone()

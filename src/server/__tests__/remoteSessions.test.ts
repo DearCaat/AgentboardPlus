@@ -276,6 +276,394 @@ test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
   },
 )
 
+async function spawnCodexWithLocks(
+  codexBin: string,
+  cwd: string,
+  env: Record<string, string | undefined>,
+  lockPaths: string[],
+) {
+  const proc = Bun.spawn([
+    codexBin,
+    '-c',
+    'import fcntl, os, sys, time; fds = [os.open(p, os.O_CREAT | os.O_RDWR) for p in sys.argv[1:]]; [fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB) for fd in fds]; print("ready", flush=True); time.sleep(30)',
+    ...lockPaths,
+  ], {
+    cwd,
+    stdout: 'pipe',
+    stderr: 'ignore',
+    env,
+  })
+  const reader = proc.stdout.getReader()
+  await reader.read()
+  reader.releaseLock()
+  return proc
+}
+
+function runCodexPrefixProbe(marker: string, pane: string, prefix: string) {
+  const cmd = "tmux() { printf '%s\\n' '" + pane + "'; }; " +
+    remoteHarnessProbeCommand(marker, [pane], {}, {}, { [pane]: prefix })
+  const res = Bun.spawnSync(['sh', '-c', cmd], { stdout: 'pipe', stderr: 'pipe' })
+  expect(res.exitCode).toBe(0)
+  return JSON.parse(res.stdout.toString().split('\n')[1])
+}
+
+test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
+  'resolves unmaterialized Codex prefix with two active locks via tui-thread-reference-capabilities and shell_snapshots',
+  async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agentboard-codex-unmat-'))
+    const cwd = join(baseDir, 'ws')
+    const locksDir = join(baseDir, 'thread-writer-locks')
+    const refDir = join(baseDir, 'tui-thread-reference-capabilities')
+    const snapDir = join(baseDir, 'shell_snapshots')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(locksDir, { recursive: true })
+    mkdirSync(refDir, { recursive: true })
+    mkdirSync(snapDir, { recursive: true })
+    const codexBin = join(baseDir, 'codex')
+    symlinkSync(Bun.which('python3')!, codexBin)
+
+    const prefixRef = '01e27a75'
+    const idRefMain = `${prefixRef}-1111-7801-8e0a-6c2576988001`
+    const idRefAux = `${prefixRef}-2222-7903-91fe-59e854d2ed02`
+    writeFileSync(join(refDir, idRefMain), '')
+
+    const prefixSnap = '01f27a76'
+    const idSnapMain = `${prefixSnap}-1111-7801-8e0a-6c2576988003`
+    const idSnapAux = `${prefixSnap}-2222-7903-91fe-59e854d2ed04`
+    writeFileSync(join(snapDir, `${idSnapMain}.12345.sh`), '#!/bin/sh\n')
+
+    const proc = await spawnCodexWithLocks(
+      codexBin,
+      cwd,
+      { ...process.env, CODEX_HOME: baseDir, CODEX_SQLITE_HOME: baseDir },
+      [
+        join(locksDir, `${idRefMain}.lock`),
+        join(locksDir, `${idRefAux}.lock`),
+        join(locksDir, `${idSnapMain}.lock`),
+        join(locksDir, `${idSnapAux}.lock`),
+      ],
+    )
+    try {
+      const pane = `300:@1:${proc.pid}`
+      expect(runCodexPrefixProbe('codex-unmat-ref', pane, prefixRef)).toEqual({
+        [pane]: {
+          sessionId: idRefMain,
+          resolvedFromPrefix: prefixRef,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+      expect(runCodexPrefixProbe('codex-unmat-snap', pane, prefixSnap)).toEqual({
+        [pane]: {
+          sessionId: idSnapMain,
+          resolvedFromPrefix: prefixSnap,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+    } finally {
+      proc.kill()
+      await proc.exited
+      rmSync(baseDir, { recursive: true, force: true })
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
+  'avoids stale closed session in tui-thread-reference-capabilities and resolves active lock via logs_2.sqlite',
+  async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agentboard-codex-logs-'))
+    const cwd = join(baseDir, 'ws')
+    const locksDir = join(baseDir, 'thread-writer-locks')
+    const refDir = join(baseDir, 'tui-thread-reference-capabilities')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(locksDir, { recursive: true })
+    mkdirSync(refDir, { recursive: true })
+    const codexBin = join(baseDir, 'codex')
+    symlinkSync(Bun.which('python3')!, codexBin)
+
+    const prefix = '02a27a77'
+    const idStale = `${prefix}-0000-7801-8e0a-6c2576988010`
+    const idNewMain = `${prefix}-1111-7801-8e0a-6c2576988011`
+    const idNewAux = `${prefix}-2222-7903-91fe-59e854d2ed12`
+    writeFileSync(join(refDir, idStale), '')
+
+    const proc = await spawnCodexWithLocks(
+      codexBin,
+      cwd,
+      { ...process.env, CODEX_HOME: baseDir, CODEX_SQLITE_HOME: baseDir },
+      [
+        join(locksDir, `${idNewMain}.lock`),
+        join(locksDir, `${idNewAux}.lock`),
+      ],
+    )
+    try {
+      const pane = `300:@2:${proc.pid}`
+      expect(runCodexPrefixProbe('codex-logs-absent', pane, prefix)).toEqual({
+        [pane]: {
+          sessionId: null,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+
+      const logsDb = new Database(join(baseDir, 'logs_2.sqlite'))
+      logsDb.exec('CREATE TABLE logs (thread_id TEXT, feedback_log_body TEXT)')
+      logsDb.query('INSERT INTO logs (thread_id, feedback_log_body) VALUES (?, ?)').run(
+        idNewMain,
+        'session start originator=codex-tui',
+      )
+      logsDb.close()
+
+      expect(runCodexPrefixProbe('codex-logs-hit', pane, prefix)).toEqual({
+        [pane]: {
+          sessionId: idNewMain,
+          resolvedFromPrefix: prefix,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+    } finally {
+      proc.kill()
+      await proc.exited
+      rmSync(baseDir, { recursive: true, force: true })
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
+  'returns null when two active Codex locks both appear in tui-thread-reference-capabilities',
+  async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agentboard-codex-conflict-'))
+    const cwd = join(baseDir, 'ws')
+    const locksDir = join(baseDir, 'thread-writer-locks')
+    const refDir = join(baseDir, 'tui-thread-reference-capabilities')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(locksDir, { recursive: true })
+    mkdirSync(refDir, { recursive: true })
+    const codexBin = join(baseDir, 'codex')
+    symlinkSync(Bun.which('python3')!, codexBin)
+
+    const prefix = '02b27a78'
+    const idA = `${prefix}-1111-7801-8e0a-6c2576988021`
+    const idB = `${prefix}-2222-7903-91fe-59e854d2ed22`
+    writeFileSync(join(refDir, idA), '')
+    writeFileSync(join(refDir, idB), '')
+
+    const proc = await spawnCodexWithLocks(
+      codexBin,
+      cwd,
+      { ...process.env, CODEX_HOME: baseDir, CODEX_SQLITE_HOME: baseDir },
+      [
+        join(locksDir, `${idA}.lock`),
+        join(locksDir, `${idB}.lock`),
+      ],
+    )
+    try {
+      const pane = `300:@3:${proc.pid}`
+      expect(runCodexPrefixProbe('codex-tui-conflict', pane, prefix)).toEqual({
+        [pane]: {
+          sessionId: null,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+    } finally {
+      proc.kill()
+      await proc.exited
+      rmSync(baseDir, { recursive: true, force: true })
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
+  'excludes archived, exec, and subagent IDs from state_5.sqlite even when present in artifacts and active locks',
+  async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agentboard-codex-excl-'))
+    const cwd = join(baseDir, 'ws')
+    const locksDir = join(baseDir, 'thread-writer-locks')
+    const refDir = join(baseDir, 'tui-thread-reference-capabilities')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(locksDir, { recursive: true })
+    mkdirSync(refDir, { recursive: true })
+    const codexBin = join(baseDir, 'codex')
+    symlinkSync(Bun.which('python3')!, codexBin)
+
+    const prefix = '02c27a79'
+    const idArchived = `${prefix}-0001-7801-8e0a-6c2576988031`
+    const idExec = `${prefix}-0002-7801-8e0a-6c2576988032`
+    const idSubagent = `${prefix}-0003-7801-8e0a-6c2576988033`
+    const db = new Database(join(baseDir, 'state_5.sqlite'))
+    db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER, source TEXT, cwd TEXT)')
+    const ins = db.query('INSERT INTO threads (id, rollout_path, archived, source, cwd) VALUES (?, ?, ?, ?, ?)')
+    ins.run(idArchived, join(baseDir, 'archived.jsonl'), 1, 'cli', cwd)
+    ins.run(idExec, join(baseDir, 'exec.jsonl'), 0, 'exec', cwd)
+    ins.run(idSubagent, join(baseDir, 'subagent.jsonl'), 0, '{"subagent":{"thread_spawn":{"parent_thread_id":"p","depth":1}}}', cwd)
+    db.close()
+
+    const logsDb = new Database(join(baseDir, 'logs_2.sqlite'))
+    logsDb.exec('CREATE TABLE logs (thread_id TEXT, feedback_log_body TEXT)')
+    const logIns = logsDb.query('INSERT INTO logs (thread_id, feedback_log_body) VALUES (?, ?)')
+    for (const id of [idArchived, idExec, idSubagent]) {
+      writeFileSync(join(refDir, id), '')
+      logIns.run(id, 'originator=codex-tui')
+    }
+    logsDb.close()
+
+    const proc = await spawnCodexWithLocks(
+      codexBin,
+      cwd,
+      { ...process.env, CODEX_HOME: baseDir, CODEX_SQLITE_HOME: baseDir },
+      [idArchived, idExec, idSubagent].map((id) => join(locksDir, `${id}.lock`)),
+    )
+    try {
+      const pane = `300:@4:${proc.pid}`
+      expect(runCodexPrefixProbe('codex-excluded', pane, prefix)).toEqual({
+        [pane]: {
+          sessionId: null,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+    } finally {
+      proc.kill()
+      await proc.exited
+      rmSync(baseDir, { recursive: true, force: true })
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
+  'supports separated CODEX_SQLITE_HOME with state_6.sqlite and CODEX_HOME artifacts',
+  async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agentboard-codex-split-'))
+    const homeDir = join(baseDir, 'home')
+    const sqliteDir = join(baseDir, 'sqlite')
+    const cwd = join(baseDir, 'ws')
+    const locksDir = join(homeDir, 'thread-writer-locks')
+    const refDir = join(homeDir, 'tui-thread-reference-capabilities')
+    mkdirSync(sqliteDir, { recursive: true })
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(locksDir, { recursive: true })
+    mkdirSync(refDir, { recursive: true })
+    const codexBin = join(baseDir, 'codex')
+    symlinkSync(Bun.which('python3')!, codexBin)
+
+    const prefixUnmat = '02d27a80'
+    const idUnmatMain = `${prefixUnmat}-1111-7801-8e0a-6c2576988041`
+    const idUnmatAux = `${prefixUnmat}-2222-7903-91fe-59e854d2ed42`
+    const idOldV5 = `${prefixUnmat}-9999-7801-8e0a-6c2576988049`
+    writeFileSync(join(refDir, idUnmatMain), '')
+
+    const prefixV6 = '02e27a81'
+    const idFromV6 = `${prefixV6}-1111-7801-8e0a-6c2576988051`
+
+    // Seed an older state_5.sqlite entry to verify state_6.sqlite takes precedence.
+    const db5 = new Database(join(sqliteDir, 'state_5.sqlite'))
+    db5.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER, source TEXT, cwd TEXT)')
+    db5.query('INSERT INTO threads (id, rollout_path, archived, source, cwd) VALUES (?, ?, ?, ?, ?)').run(
+      idOldV5,
+      join(sqliteDir, 'old.jsonl'),
+      0,
+      'cli',
+      cwd,
+    )
+    db5.close()
+
+    const db6 = new Database(join(sqliteDir, 'state_6.sqlite'))
+    db6.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER, source TEXT, cwd TEXT)')
+    db6.query('INSERT INTO threads (id, rollout_path, archived, source, cwd) VALUES (?, ?, ?, ?, ?)').run(
+      idFromV6,
+      join(sqliteDir, 'v6.jsonl'),
+      0,
+      'vscode',
+      cwd,
+    )
+    db6.close()
+
+    const proc = await spawnCodexWithLocks(
+      codexBin,
+      cwd,
+      { ...process.env, CODEX_HOME: homeDir, CODEX_SQLITE_HOME: sqliteDir },
+      [
+        join(locksDir, `${idUnmatMain}.lock`),
+        join(locksDir, `${idUnmatAux}.lock`),
+      ],
+    )
+    try {
+      const pane = `300:@5:${proc.pid}`
+      expect(runCodexPrefixProbe('codex-split-unmat', pane, prefixUnmat)).toEqual({
+        [pane]: {
+          sessionId: idUnmatMain,
+          resolvedFromPrefix: prefixUnmat,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+      expect(runCodexPrefixProbe('codex-split-v6', pane, prefixV6)).toEqual({
+        [pane]: {
+          sessionId: idFromV6,
+          resolvedFromPrefix: prefixV6,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+    } finally {
+      proc.kill()
+      await proc.exited
+      rmSync(baseDir, { recursive: true, force: true })
+    }
+  },
+)
+
+test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
+  'single-lock fallback accepts one active flock lock and rejects one unlocked stale lock file on Linux',
+  async () => {
+    const baseDir = mkdtempSync(join(tmpdir(), 'agentboard-codex-singlelock-'))
+    const cwd = join(baseDir, 'ws')
+    const locksDir = join(baseDir, 'thread-writer-locks')
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(locksDir, { recursive: true })
+    const codexBin = join(baseDir, 'codex')
+    symlinkSync(Bun.which('python3')!, codexBin)
+
+    const prefixActive = '02f27a82'
+    const idActive = `${prefixActive}-1111-7801-8e0a-6c2576988061`
+    const prefixStale = '02f27a83'
+    const idStale = `${prefixStale}-2222-7801-8e0a-6c2576988062`
+    writeFileSync(join(locksDir, `${idStale}.lock`), '')
+
+    const proc = await spawnCodexWithLocks(
+      codexBin,
+      cwd,
+      { ...process.env, CODEX_HOME: baseDir, CODEX_SQLITE_HOME: baseDir },
+      [join(locksDir, `${idActive}.lock`)],
+    )
+    try {
+      const pane = `300:@6:${proc.pid}`
+      expect(runCodexPrefixProbe('codex-single-active', pane, prefixActive)).toEqual({
+        [pane]: {
+          sessionId: idActive,
+          resolvedFromPrefix: prefixActive,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+      expect(runCodexPrefixProbe('codex-single-stale', pane, prefixStale)).toEqual({
+        [pane]: {
+          sessionId: null,
+          lastResponseAt: null,
+          launchFlags: [],
+        },
+      })
+    } finally {
+      proc.kill()
+      await proc.exited
+      rmSync(baseDir, { recursive: true, force: true })
+    }
+  },
+)
+
 
 test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
   'discovers Antigravity session ID and lastResponseAt from presence lock and transcript',

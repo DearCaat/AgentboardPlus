@@ -402,6 +402,12 @@ function recordFromLiveSession(
   previous: RetainedRemoteRecord | undefined,
   nowIso: string,
 ): RetainedRemoteRecord {
+  const previousAgentSessionId =
+    session.codexFooterShortId &&
+    previous?.agentSessionId &&
+    !previous.agentSessionId.toLowerCase().startsWith(`${session.codexFooterShortId.toLowerCase()}-`)
+      ? undefined
+      : previous?.agentSessionId
   return {
     sessionId: session.id,
     workspaceId,
@@ -411,7 +417,7 @@ function recordFromLiveSession(
     tmuxWindow: session.tmuxWindow,
     projectPath: session.projectPath || previous?.projectPath || '',
     agentType: session.agentType ?? previous?.agentType,
-    agentSessionId: session.agentSessionId ?? previous?.agentSessionId,
+    agentSessionId: session.agentSessionId ?? previousAgentSessionId,
     command: session.command ?? previous?.command,
     harnessLaunchFlags: session.harnessLaunchFlags !== undefined ? session.harnessLaunchFlags : previous?.harnessLaunchFlags,
     remoteTmuxIdentity: session.remoteTmuxIdentity ?? previous?.remoteTmuxIdentity,

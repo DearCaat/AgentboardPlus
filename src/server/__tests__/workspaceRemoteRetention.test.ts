@@ -1145,6 +1145,117 @@ describe('reconcileRetainedRecords', () => {
     expect(result.records[0]?.status).toBe('resuming')
     expect(result.toAutoResume.map((r) => r.sessionId)).toEqual([prev.sessionId])
   })
+
+  test('clears stale previous agentSessionId when live codex session switches to a conflicting codexFooterShortId', () => {
+    const prev = makeRetainedRecord({
+      sessionId: 'remote:host-a:review:@2',
+      host: 'host-a',
+      tmuxName: 'review',
+      windowName: 'review',
+      tmuxWindow: 'review:@2',
+      agentType: 'codex',
+      agentSessionId: '03a11111-1111-7000-8000-000000000001',
+      command: FALLBACK_SHELL,
+      remoteTmuxIdentity: '$2:300:1700000200',
+    })
+    const liveSwitched = makeRemoteSession({
+      id: 'remote:host-a:review:@2',
+      host: 'host-a',
+      name: 'review',
+      tmuxWindow: 'review:@2',
+      agentType: 'codex',
+      agentSessionId: undefined,
+      codexFooterShortId: '03b22222',
+      command: FALLBACK_SHELL,
+      remoteTmuxIdentity: '$2:300:1700000200',
+    })
+
+    const result = reconcileRetainedRecords({
+      existing: [prev],
+      workspaceMembership: new Map([['ws-1', new Set([prev.sessionId])]]),
+      liveSessions: [liveSwitched],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 280_000,
+    })
+
+    expect(result.changed).toBe(true)
+    expect(result.records).toHaveLength(1)
+    expect(result.records[0]?.agentSessionId).toBeUndefined()
+  })
+
+  test('preserves previous agentSessionId when live codexFooterShortId is undefined or matches previous prefix', () => {
+    const prevId = '03a11111-1111-7000-8000-000000000001'
+    const prev = makeRetainedRecord({
+      sessionId: 'remote:host-a:review:@2',
+      host: 'host-a',
+      tmuxName: 'review',
+      windowName: 'review',
+      tmuxWindow: 'review:@2',
+      agentType: 'codex',
+      agentSessionId: prevId,
+      command: FALLBACK_SHELL,
+      remoteTmuxIdentity: '$2:300:1700000200',
+    })
+
+    const withoutShortId = reconcileRetainedRecords({
+      existing: [prev],
+      workspaceMembership: new Map([['ws-1', new Set([prev.sessionId])]]),
+      liveSessions: [
+        makeRemoteSession({
+          id: prev.sessionId,
+          host: 'host-a',
+          name: 'review',
+          tmuxWindow: 'review:@2',
+          agentType: 'codex',
+          agentSessionId: undefined,
+          codexFooterShortId: undefined,
+          command: FALLBACK_SHELL,
+          remoteTmuxIdentity: '$2:300:1700000200',
+        }),
+      ],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 285_000,
+    })
+    expect(withoutShortId.changed).toBe(false)
+    expect(withoutShortId.records[0]?.agentSessionId).toBe(prevId)
+
+    const matchingPrefix = reconcileRetainedRecords({
+      existing: [prev],
+      workspaceMembership: new Map([['ws-1', new Set([prev.sessionId])]]),
+      liveSessions: [
+        makeRemoteSession({
+          id: prev.sessionId,
+          host: 'host-a',
+          name: 'review',
+          tmuxWindow: 'review:@2',
+          agentType: 'codex',
+          agentSessionId: undefined,
+          codexFooterShortId: '03A11111',
+          command: FALLBACK_SHELL,
+          remoteTmuxIdentity: '$2:300:1700000200',
+        }),
+      ],
+      hostOk: new Map([['host-a', true]]),
+      hostRecovered: new Set(),
+      explicitlyRemovedIds: new Set(),
+      inFlightKeys: new Set(),
+      getTemplate: templateFor,
+      baseTmuxSession: BASE_TMUX,
+      now: 290_000,
+    })
+    expect(matchingPrefix.changed).toBe(false)
+    expect(matchingPrefix.records[0]?.agentSessionId).toBe(prevId)
+  })
 })
 
 describe('parkDisplacedRetainedId', () => {
