@@ -119,6 +119,10 @@ export interface HostStatus {
   ok: boolean
   lastUpdated: string
   error?: string
+  consecutiveFailures?: number
+  recentFailures?: number
+  lastError?: string
+  lastErrorAt?: string
 }
 
 // Directory browser types
@@ -144,6 +148,8 @@ export interface RemoteChannelProbe {
   rttMs: number | null
   state: 'ok' | 'no-socket' | 'timeout' | 'error'
   error?: string
+  mode?: 'mux' | 'dedicated'
+  connectMs?: number | null
 }
 
 export interface RemoteWindowDiagnostic {
@@ -204,6 +210,7 @@ export interface TerminalDiagnostics {
   server?: ServerHealthSnapshot
   stream?: TerminalStreamMetrics
   remoteHost?: RemoteHostHealthSnapshot
+  probedAt?: number
   measuredAt: number
 }
 

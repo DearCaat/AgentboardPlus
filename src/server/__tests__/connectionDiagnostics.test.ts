@@ -595,3 +595,160 @@ test('TerminalLeases and boardGrants enforce shared token boundaries on diagnost
   expect(sharedSock.frames).toContainEqual({ type: 'error', message: 'This token cannot access that action' })
   expect(resetHostCalls).toHaveLength(0)
 })
+
+test('probeRemoteSshChannel dedicated pty mode skips MOTD noise, warms up, and measures 3 echo samples', async () => {
+  const saved = process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX
+  process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX = '0'
+  try {
+    const calls: string[][] = []
+    const writtenLines: string[] = []
+    const encoder = new TextEncoder()
+    let motdSent = false
+    const spawnFn = ((cmd: string[]) => {
+      calls.push(cmd)
+      let controller!: ReadableStreamDefaultController<Uint8Array>
+      const stdout = new ReadableStream<Uint8Array>({
+        start(c) {
+          controller = c
+        },
+      })
+      let resolveExited!: (code: number) => void
+      const exited = new Promise<number>(resolve => { resolveExited = resolve })
+      const stdin = {
+        write(chunk: string) {
+          const line = chunk.replace(/\r?\n$/, '')
+          writtenLines.push(line)
+          queueMicrotask(() => {
+            if (!motdSent) {
+              motdSent = true
+              controller.enqueue(encoder.encode('Welcome to remote-host MOTD\r\n'))
+            }
+            controller.enqueue(encoder.encode(`${line}\n`))
+          })
+        },
+        flush() {},
+        end() {
+          try { controller.close() } catch { /* already closed */ }
+          resolveExited(0)
+        },
+      }
+      return {
+        stdin,
+        stdout,
+        exited,
+        kill() {
+          try { controller.close() } catch { /* already closed */ }
+          resolveExited(143)
+        },
+      } as unknown as ReturnType<typeof Bun.spawn>
+    }) as unknown as typeof Bun.spawn
+
+    const res = await probeRemoteSshChannel('host-dedicated-ok', 'pty', [], {
+      spawnFn,
+      bypassCache: true,
+    })
+
+    expect(calls).toHaveLength(1)
+    const args = calls[0]!
+    expect(args.slice(0, 7)).toEqual(['ssh', '-o', 'BatchMode=yes', '-o', 'ControlMaster=no', '-o', 'ControlPath=none'])
+    expect(args).toContain('-T')
+    expect(args).toContain('host-dedicated-ok')
+    expect(writtenLines).toHaveLength(4)
+    expect(res.ok).toBe(true)
+    expect(res.state).toBe('ok')
+    expect(res.mode).toBe('dedicated')
+    expect(typeof res.rttMs).toBe('number')
+    expect(res.rttMs!).toBeGreaterThanOrEqual(0)
+    expect(typeof res.connectMs).toBe('number')
+    expect(res.connectMs!).toBeGreaterThanOrEqual(0)
+  } finally {
+    if (saved === undefined) delete process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX
+    else process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX = saved
+  }
+})
+
+test('probeRemoteSshChannel dedicated pty mode returns timeout and kills hung ssh process', async () => {
+  const saved = process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX
+  process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX = '0'
+  try {
+    let killed = false
+    const spawnFn = (() => {
+      const stdout = new ReadableStream<Uint8Array>({
+        start() {
+          // Intentionally keep open without emitting echo lines
+        },
+      })
+      let resolveExited!: (code: number) => void
+      const exited = new Promise<number>(resolve => { resolveExited = resolve })
+      return {
+        stdin: {
+          write() {},
+          flush() {},
+          end() {},
+        },
+        stdout,
+        exited,
+        kill() {
+          killed = true
+          resolveExited(143)
+        },
+      } as unknown as ReturnType<typeof Bun.spawn>
+    }) as unknown as typeof Bun.spawn
+
+    const res = await probeRemoteSshChannel('host-dedicated-timeout', 'pty', [], {
+      spawnFn,
+      timeoutMs: 30,
+      bypassCache: true,
+    })
+
+    expect(killed).toBe(true)
+    expect(res).toMatchObject({
+      ok: false,
+      state: 'timeout',
+      mode: 'dedicated',
+      error: 'SSH probe timed out',
+    })
+  } finally {
+    if (saved === undefined) delete process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX
+    else process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX = saved
+  }
+})
+
+test('probeRemoteSshChannel dedicated pty mode returns error when stdout closes with exit code 255', async () => {
+  const saved = process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX
+  process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX = '0'
+  try {
+    const spawnFn = (() => {
+      const stdout = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.close()
+        },
+      })
+      return {
+        stdin: {
+          write() {},
+          flush() {},
+          end() {},
+        },
+        stdout,
+        exited: Promise.resolve(255),
+        kill() {},
+      } as unknown as ReturnType<typeof Bun.spawn>
+    }) as unknown as typeof Bun.spawn
+
+    const res = await probeRemoteSshChannel('host-dedicated-error', 'pty', [], {
+      spawnFn,
+      bypassCache: true,
+    })
+
+    expect(res).toMatchObject({
+      ok: false,
+      state: 'error',
+      mode: 'dedicated',
+      error: 'SSH exited with code 255',
+    })
+  } finally {
+    if (saved === undefined) delete process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX
+    else process.env.AGENTBOARD_REMOTE_PTY_MULTIPLEX = saved
+  }
+})

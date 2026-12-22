@@ -1,17 +1,28 @@
-import type { TerminalDiagnostics } from '@shared/types'
+import type { HostStatus, RemoteChannelProbe, TerminalDiagnostics } from '@shared/types'
 import type { ConnectionStatus } from '../stores/sessionStore'
 import type { BrowserPerfSnapshot } from './browserPerfMonitor'
 
 export type BottleneckLayer = 'ok' | 'browser' | 'stream' | 'server' | 'ssh' | 'remote-host'
 export type BottleneckSeverity = 'good' | 'warn' | 'bad'
 
+export const SSH_RTT_WARN_MS = 500
+export const SSH_RTT_BAD_MS = 1500
+export const SSH_CONNECT_WARN_MS = 5000
+export const SSH_CONNECT_BAD_MS = 8000
+export const WS_RTT_WARN_MS = 200
+export const WS_RTT_BAD_MS = 800
+export const PROBE_STALE_MS = 120_000
+
 export interface BottleneckInput {
   connectionStatus: ConnectionStatus
   wsRttMs: number | null
   wsOverloads: number
   wsStalls: number
+  wsBufferedAmount?: number
+  hostStatus?: HostStatus | null
   diagnostics: TerminalDiagnostics | null
   browser: BrowserPerfSnapshot
+  now?: number
 }
 
 export interface BottleneckVerdict {
@@ -28,6 +39,29 @@ interface Candidate extends BottleneckVerdict {
 const MIB = 1024 * 1024
 const GIB = 1024 * MIB
 
+export function isProbeFresh(diagnostics: TerminalDiagnostics | null, now = Date.now()): boolean {
+  if (!diagnostics?.probedAt) return true
+  return now - diagnostics.probedAt <= PROBE_STALE_MS
+}
+
+export function getProbeSeverity(probe: RemoteChannelProbe | undefined): 'good' | 'warn' | 'bad' | 'neutral' {
+  if (!probe) return 'neutral'
+  if (!probe.ok) return probe.state === 'no-socket' ? 'neutral' : 'bad'
+  if (
+    (probe.rttMs !== null && probe.rttMs >= SSH_RTT_BAD_MS) ||
+    (probe.connectMs !== null && probe.connectMs !== undefined && probe.connectMs >= SSH_CONNECT_BAD_MS)
+  ) {
+    return 'bad'
+  }
+  if (
+    (probe.rttMs !== null && probe.rttMs >= SSH_RTT_WARN_MS) ||
+    (probe.connectMs !== null && probe.connectMs !== undefined && probe.connectMs >= SSH_CONNECT_WARN_MS)
+  ) {
+    return 'warn'
+  }
+  return 'good'
+}
+
 /**
  * Deterministic multi-layer bottleneck classifier. Scores observed signals across
  * Browser/Render, Stream/Backpressure, Hub Server, SSH/Network, and Remote Host,
@@ -35,7 +69,18 @@ const GIB = 1024 * MIB
  */
 export function classifyBottleneck(input: BottleneckInput): BottleneckVerdict {
   const candidates: Candidate[] = []
-  const { connectionStatus, wsRttMs, wsOverloads, wsStalls, diagnostics, browser } = input
+  const {
+    connectionStatus,
+    wsRttMs,
+    wsOverloads,
+    wsStalls,
+    wsBufferedAmount,
+    hostStatus,
+    diagnostics,
+    browser,
+    now,
+  } = input
+  const probesFresh = isProbeFresh(diagnostics, now ?? diagnostics?.measuredAt ?? Date.now())
 
   // 1. Browser / Rendering layer
   const { fps, maxFrameGapMs, maxLongTaskMs30s, longTaskCount30s, terminal } = browser
@@ -74,7 +119,16 @@ export function classifyBottleneck(input: BottleneckInput): BottleneckVerdict {
     })
   }
 
-  // 2. WebSocket / SSH connection layer
+  // 2. Network / WebSocket / SSH layer
+  const ctl = probesFresh ? diagnostics?.controlProbe : undefined
+  const pty = probesFresh ? diagnostics?.ptyProbe : undefined
+  const badProbe =
+    pty && !pty.ok && pty.state !== 'no-socket'
+      ? { label: 'SSH Terminal (pty)', probe: pty }
+      : ctl && !ctl.ok && ctl.state !== 'no-socket'
+        ? { label: 'SSH Control (ctl)', probe: ctl }
+        : null
+
   if (connectionStatus !== 'connected') {
     candidates.push({
       layer: 'ssh',
@@ -83,55 +137,97 @@ export function classifyBottleneck(input: BottleneckInput): BottleneckVerdict {
       title: 'WebSocket disconnected',
       detail: `status: ${connectionStatus}`,
     })
-  }
-
-  const ctl = diagnostics?.controlProbe
-  const pty = diagnostics?.ptyProbe
-  const badProbe = (ctl && !ctl.ok && ctl.state !== 'no-socket')
-    ? { label: 'ctl', probe: ctl }
-    : (pty && !pty.ok && pty.state !== 'no-socket')
-      ? { label: 'pty', probe: pty }
-      : null
-  if (badProbe) {
-    candidates.push({
-      layer: 'ssh',
-      severity: 'bad',
-      score: 92,
-      title: 'SSH channel unreachable',
-      detail: `${badProbe.label}: ${badProbe.probe.error ?? badProbe.probe.state}`,
-    })
   } else {
-    const maxSshRtt = Math.max(ctl?.rttMs ?? 0, pty?.rttMs ?? 0)
-    if (maxSshRtt >= 3000) {
+    if (badProbe) {
       candidates.push({
         layer: 'ssh',
         severity: 'bad',
-        score: 88,
-        title: 'SSH latency very high',
-        detail: `SSH RTT ${maxSshRtt} ms`,
+        score: 92,
+        title: 'SSH channel unreachable',
+        detail: `${badProbe.label}: ${badProbe.probe.error ?? badProbe.probe.state}`,
       })
-    } else if (maxSshRtt >= 1200 || (wsRttMs !== null && wsRttMs >= 250)) {
-      const parts: string[] = []
-      if (maxSshRtt >= 1200) parts.push(`SSH ${maxSshRtt} ms`)
-      if (wsRttMs !== null && wsRttMs >= 250) parts.push(`WS ${wsRttMs} ms`)
-      candidates.push({
-        layer: 'ssh',
-        severity: 'warn',
-        score: 60,
-        title: 'High network / SSH latency',
-        detail: parts.join(' · '),
-      })
+    }
+
+    if (hostStatus) {
+      const consec = hostStatus.consecutiveFailures ?? 0
+      const recent = hostStatus.recentFailures ?? 0
+      if (!hostStatus.ok || consec >= 1) {
+        const err = hostStatus.error ?? hostStatus.lastError ?? 'Host unreachable'
+        candidates.push({
+          layer: 'ssh',
+          severity: 'bad',
+          score: 91,
+          title: 'Remote host polling failing',
+          detail: consec > 1 ? `${consec}× failing · ${err}` : err,
+        })
+      } else if (recent >= 2) {
+        const parts = [`${recent} recent poll failures`]
+        if (hostStatus.lastError) parts.push(hostStatus.lastError)
+        candidates.push({
+          layer: 'ssh',
+          severity: 'warn',
+          score: 62,
+          title: 'Intermittent remote SSH failures',
+          detail: parts.join(' · '),
+        })
+      }
+    }
+
+    if (!badProbe) {
+      const maxSshRtt = Math.max(
+        ctl?.ok && ctl.rttMs !== null ? ctl.rttMs : 0,
+        pty?.ok && pty.rttMs !== null ? pty.rttMs : 0,
+      )
+      const maxSshConnect = Math.max(
+        ctl?.ok && ctl.connectMs ? ctl.connectMs : 0,
+        pty?.ok && pty.connectMs ? pty.connectMs : 0,
+      )
+      if (
+        maxSshRtt >= SSH_RTT_BAD_MS ||
+        maxSshConnect >= SSH_CONNECT_BAD_MS ||
+        (wsRttMs !== null && wsRttMs >= WS_RTT_BAD_MS)
+      ) {
+        const parts: string[] = []
+        if (maxSshRtt >= SSH_RTT_WARN_MS) parts.push(`SSH RTT ${maxSshRtt} ms`)
+        if (maxSshConnect >= SSH_CONNECT_WARN_MS) parts.push(`connect ${(maxSshConnect / 1000).toFixed(1)}s`)
+        if (wsRttMs !== null && wsRttMs >= WS_RTT_WARN_MS) parts.push(`WS ${wsRttMs} ms`)
+        candidates.push({
+          layer: 'ssh',
+          severity: 'bad',
+          score: 88,
+          title: 'SSH latency very high',
+          detail: parts.join(' · '),
+        })
+      } else if (
+        maxSshRtt >= SSH_RTT_WARN_MS ||
+        maxSshConnect >= SSH_CONNECT_WARN_MS ||
+        (wsRttMs !== null && wsRttMs >= WS_RTT_WARN_MS)
+      ) {
+        const parts: string[] = []
+        if (maxSshRtt >= SSH_RTT_WARN_MS) parts.push(`SSH ${maxSshRtt} ms`)
+        if (maxSshConnect >= SSH_CONNECT_WARN_MS) parts.push(`connect ${(maxSshConnect / 1000).toFixed(1)}s`)
+        if (wsRttMs !== null && wsRttMs >= WS_RTT_WARN_MS) parts.push(`WS ${wsRttMs} ms`)
+        candidates.push({
+          layer: 'ssh',
+          severity: 'warn',
+          score: 60,
+          title: 'High network / SSH latency',
+          detail: parts.join(' · '),
+        })
+      }
     }
   }
 
   // 3. Stream / Output flood backpressure layer
   const unacked = diagnostics?.stream?.unackedBytes ?? 0
   const maxUnacked = diagnostics?.stream?.maxUnackedBytes ?? MIB
+  const wsBuffered = Math.max(diagnostics?.stream?.wsBufferedBytes ?? 0, wsBufferedAmount ?? 0)
   const outputBps = Math.max(diagnostics?.outputBytesPerSec ?? 0, terminal.rxBytesPerSec)
-  if (wsOverloads > 0 || unacked >= maxUnacked * 0.6 || outputBps >= MIB) {
+  if (wsOverloads > 0 || unacked >= maxUnacked * 0.6 || outputBps >= MIB || wsBuffered >= 4 * MIB) {
     const parts: string[] = []
     if (wsOverloads > 0) parts.push(`${wsOverloads} overload(s)`)
     if (unacked >= 64 * 1024) parts.push(`backlog ${Math.round(unacked / 1024)} KB`)
+    if (wsBuffered >= MIB) parts.push(`WS buffer ${(wsBuffered / MIB).toFixed(1)} MB`)
     if (outputBps >= 256 * 1024) parts.push(`${Math.round(outputBps / 1024)} KB/s`)
     candidates.push({
       layer: 'stream',
@@ -140,10 +236,11 @@ export function classifyBottleneck(input: BottleneckInput): BottleneckVerdict {
       title: 'Terminal output congested',
       detail: parts.join(' · '),
     })
-  } else if (wsStalls > 0 || unacked >= maxUnacked * 0.25 || outputBps >= 512 * 1024) {
+  } else if (wsStalls > 0 || unacked >= maxUnacked * 0.25 || outputBps >= 512 * 1024 || wsBuffered >= MIB) {
     const parts: string[] = []
     if (wsStalls > 0) parts.push(`${wsStalls} stall(s)`)
     if (unacked >= 32 * 1024) parts.push(`backlog ${Math.round(unacked / 1024)} KB`)
+    if (wsBuffered >= MIB) parts.push(`WS buffer ${(wsBuffered / MIB).toFixed(1)} MB`)
     if (outputBps >= 256 * 1024) parts.push(`${Math.round(outputBps / 1024)} KB/s`)
     candidates.push({
       layer: 'stream',
@@ -190,8 +287,8 @@ export function classifyBottleneck(input: BottleneckInput): BottleneckVerdict {
     }
   }
 
-  // 5. Remote host resource layer (when probed)
-  const rh = diagnostics?.remoteHost
+  // 5. Remote host resource layer (when freshly probed)
+  const rh = probesFresh ? diagnostics?.remoteHost : undefined
   if (rh && rh.ok) {
     const loadRatio = rh.load1 !== null && rh.cpuCores && rh.cpuCores > 0 ? rh.load1 / rh.cpuCores : null
     if (

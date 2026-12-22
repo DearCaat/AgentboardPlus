@@ -184,7 +184,9 @@ export class TerminalRuntime {
       result.controlProbe = controlProbe
       result.ptyProbe = ptyProbe
       if (remoteHost) result.remoteHost = remoteHost
-      result.measuredAt = Date.now()
+      const probedAt = Date.now()
+      result.probedAt = probedAt
+      result.measuredAt = probedAt
     }
 
     return result

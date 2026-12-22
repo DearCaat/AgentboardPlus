@@ -16,6 +16,7 @@ import {
   remoteContentCache,
   findOrphanWsSessions,
   buildReapOrphanWsCommand,
+  RemoteSessionPoller,
 } from '../remoteSessions'
 import { remoteSshOptions, resetRemoteSshControlMaster } from '../sshOptions'
 import { applyRemoteHarnessMetadata, remoteHarnessProbeCommand } from '../remoteHarnessMetadata'
@@ -1937,5 +1938,114 @@ describe('applyRemoteHarnessMetadata', () => {
     // Prefix mismatch (01a27a99 does not start with 01a27a72-) must not be adopted
     expect(mismatchSession.agentSessionId).toBeUndefined()
     expect(mismatchSession.codexFooterSessionId).toBeUndefined()
+  })
+})
+
+describe('RemoteSessionPoller host failure tracking', () => {
+  test('accumulates consecutiveFailures across sshResetThreshold resets, preserves recentFailures after recovery, and omits fields for clean hosts', async () => {
+    const originalSpawn = Bun.spawn
+    const spawnCalls: string[][] = []
+    Bun.spawn = ((args: string[]) => {
+      spawnCalls.push(args)
+      return {
+        exited: Promise.resolve(0),
+        kill() {},
+      } as unknown as ReturnType<typeof Bun.spawn>
+    }) as unknown as typeof Bun.spawn
+
+    try {
+      const poller = new RemoteSessionPoller({
+        hosts: ['host-a', 'host-healthy'],
+        pollIntervalMs: 60_000,
+        timeoutMs: 4_000,
+        staleAfterMs: 30_000,
+        tmuxSessionPrefix: 'agentboard',
+        discoverPrefixes: [],
+        sshResetThreshold: 2,
+      })
+
+      const record = (snapshot: {
+        host: string
+        sessions: Session[]
+        ok: boolean
+        error?: string
+        sshError?: boolean
+        updatedAt: number
+      }) => (poller as unknown as {
+        recordSnapshotAndHeal: (s: typeof snapshot) => Promise<void>
+      }).recordSnapshotAndHeal(snapshot)
+
+      const now = Date.now()
+
+      // Clean host never failed -> optional failure fields omitted
+      await record({ host: 'host-healthy', sessions: [], ok: true, updatedAt: now })
+      const clean = poller.getHostStatus('host-healthy')
+      expect(clean.ok).toBe(true)
+      expect(clean.error).toBeUndefined()
+      expect('consecutiveFailures' in clean).toBe(false)
+      expect('recentFailures' in clean).toBe(false)
+      expect('lastError' in clean).toBe(false)
+      expect('lastErrorAt' in clean).toBe(false)
+
+      // Old failure outside 10m window should not count toward recentFailures
+      await record({
+        host: 'host-a',
+        sessions: [],
+        ok: false,
+        sshError: false,
+        error: 'stale old error',
+        updatedAt: now - 11 * 60_000,
+      })
+
+      // Failure 1
+      await record({
+        host: 'host-a',
+        sessions: [],
+        ok: false,
+        sshError: true,
+        error: 'ssh timed out 1',
+        updatedAt: now - 5_000,
+      })
+      const after1 = poller.getHostStatus('host-a')
+      expect(after1.ok).toBe(false)
+      expect(after1.consecutiveFailures).toBe(2)
+      expect(after1.recentFailures).toBe(1)
+      expect(after1.lastError).toBe('ssh timed out 1')
+      expect(after1.lastErrorAt).toBe(new Date(now - 5_000).toISOString())
+
+      // Failure 2 triggers sshResetThreshold (2) -> resets consecutiveSshErrors and calls resetRemoteSshControlMaster,
+      // while consecutiveFailures MUST keep incrementing instead of resetting to 0
+      await record({
+        host: 'host-a',
+        sessions: [],
+        ok: false,
+        sshError: true,
+        error: 'ssh timed out 2',
+        updatedAt: now - 3_000,
+      })
+      expect(spawnCalls.some(args => args[0] === 'ssh' && args.includes('-O') && args.includes('exit'))).toBe(true)
+      const after2 = poller.getHostStatus('host-a')
+      expect(after2.ok).toBe(false)
+      expect(after2.consecutiveFailures).toBe(3)
+      expect(after2.recentFailures).toBe(2)
+      expect(after2.lastError).toBe('ssh timed out 2')
+
+      // Recovery clears consecutiveFailures while keeping recentFailures, lastError, and lastErrorAt within 10m window
+      await record({
+        host: 'host-a',
+        sessions: [],
+        ok: true,
+        updatedAt: now - 1_000,
+      })
+      const recovered = poller.getHostStatus('host-a')
+      expect(recovered.ok).toBe(true)
+      expect(recovered.error).toBeUndefined()
+      expect('consecutiveFailures' in recovered).toBe(false)
+      expect(recovered.recentFailures).toBe(2)
+      expect(recovered.lastError).toBe('ssh timed out 2')
+      expect(recovered.lastErrorAt).toBe(new Date(now - 3_000).toISOString())
+    } finally {
+      Bun.spawn = originalSpawn
+    }
   })
 })

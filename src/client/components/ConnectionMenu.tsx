@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
+  HostStatus,
   RemoteChannelProbe,
   SendClientMessage,
   Session,
@@ -16,7 +17,12 @@ import { useOnClickOutside } from '../hooks/useOnClickOutside'
 import { useEscapeToClose } from '../hooks/useEscapeToClose'
 import { getWebSocketHealthSnapshot } from '../hooks/useWebSocket'
 import { useBrowserPerf } from '../utils/browserPerfMonitor'
-import { classifyBottleneck } from '../utils/bottleneckDiagnosis'
+import {
+  classifyBottleneck,
+  getProbeSeverity,
+  isProbeFresh,
+  WS_RTT_WARN_MS,
+} from '../utils/bottleneckDiagnosis'
 import { getConnectionStatusText } from '../utils/sessionStatus'
 import {
   AlertTriangleIcon,
@@ -27,6 +33,9 @@ import {
 import { ICON_SIZE } from './controlStyles'
 import { useTranslation } from '../locale'
 
+const AUTO_PROBE_DELAY_MS = 150
+const PROBE_AUTO_REFRESH_MS = 60_000
+
 interface ConnectionMenuProps {
   session: Session | null
   sessions: Session[]
@@ -36,6 +45,7 @@ interface ConnectionMenuProps {
   onRefreshView: () => void
   placement?: 'up' | 'down'
   compact?: boolean
+  hostStatus?: HostStatus | null
 }
 
 function formatRate(bytesPerSec: number | undefined): string {
@@ -55,17 +65,41 @@ function formatBytes(bytes: number | null | undefined): string {
 
 function formatProbe(probe: RemoteChannelProbe | undefined, t: ReturnType<typeof useTranslation>): string {
   if (!probe) return t('Not tested')
-  if (probe.ok && probe.rttMs !== null) return `${probe.rttMs} ms`
+  if (probe.ok && probe.rttMs !== null) {
+    if (probe.mode === 'dedicated' && probe.connectMs !== null && probe.connectMs !== undefined) {
+      return t('{rtt} ms · connect {sec}s', {
+        rtt: probe.rttMs,
+        sec: (probe.connectMs / 1000).toFixed(1),
+      })
+    }
+    return `${probe.rttMs} ms`
+  }
   if (probe.state === 'timeout') return probe.rttMs !== null ? t('Timeout ({ms} ms)', { ms: probe.rttMs }) : t('Timeout')
   if (probe.state === 'no-socket') return t('No active socket')
   return probe.error ?? t('Failed')
 }
 
-function probeSeverity(probe: RemoteChannelProbe | undefined): 'good' | 'warn' | 'bad' | 'neutral' {
-  if (!probe) return 'neutral'
-  if (!probe.ok) return probe.state === 'no-socket' ? 'neutral' : 'bad'
-  if (probe.rttMs !== null && probe.rttMs >= 1500) return 'warn'
-  return 'good'
+const SEVERITY_RANK: Record<'neutral' | 'good' | 'warn' | 'bad', number> = {
+  neutral: 0,
+  good: 1,
+  warn: 2,
+  bad: 3,
+}
+
+function pickWorstSshProbe(
+  controlProbe: RemoteChannelProbe | undefined,
+  ptyProbe: RemoteChannelProbe | undefined,
+): RemoteChannelProbe | undefined {
+  const activeCtl = controlProbe && controlProbe.state !== 'no-socket' ? controlProbe : undefined
+  const activePty = ptyProbe && ptyProbe.state !== 'no-socket' ? ptyProbe : undefined
+  if (!activeCtl) return activePty
+  if (!activePty) return activeCtl
+  const ctlRank = SEVERITY_RANK[getProbeSeverity(activeCtl)]
+  const ptyRank = SEVERITY_RANK[getProbeSeverity(activePty)]
+  if (ptyRank !== ctlRank) return ptyRank > ctlRank ? activePty : activeCtl
+  const ctlRtt = activeCtl.rttMs ?? -1
+  const ptyRtt = activePty.rttMs ?? -1
+  return ptyRtt >= ctlRtt ? activePty : activeCtl
 }
 
 function translateVerdictTitle(title: string, t: ReturnType<typeof useTranslation>): string {
@@ -74,6 +108,8 @@ function translateVerdictTitle(title: string, t: ReturnType<typeof useTranslatio
     case 'Browser rendering lag': return t('Browser rendering lag')
     case 'WebSocket disconnected': return t('WebSocket disconnected')
     case 'SSH channel unreachable': return t('SSH channel unreachable')
+    case 'Remote host polling failing': return t('Remote host polling failing')
+    case 'Intermittent remote SSH failures': return t('Intermittent remote SSH failures')
     case 'SSH latency very high': return t('SSH latency very high')
     case 'High network / SSH latency': return t('High network / SSH latency')
     case 'Terminal output congested': return t('Terminal output congested')
@@ -95,6 +131,7 @@ export default function ConnectionMenu({
   onRefreshView,
   placement = 'up',
   compact = false,
+  hostStatus: hostStatusProp,
 }: ConnectionMenuProps) {
   const t = useTranslation()
   const tRef = useRef(t)
@@ -102,6 +139,12 @@ export default function ConnectionMenu({
   const sessionId = session?.id ?? null
   const wsRttMs = useSessionStore((state) => state.wsRttMs)
   const setWsRttMs = useSessionStore((state) => state.setWsRttMs)
+  const storeHostStatus = useSessionStore((state) =>
+    session?.remote && session.host
+      ? state.hostStatuses.find((h) => h.host === session.host)
+      : undefined
+  )
+  const hostStatus = hostStatusProp !== undefined ? hostStatusProp : storeHostStatus
   const sessionOrgMap = useSessionOrganizationStore((state) => state.organization.sessions)
 
   const [open, setOpen] = useState(false)
@@ -178,7 +221,7 @@ export default function ConnectionMenu({
         setProbing(false)
         setActionMessage(tRef.current('Latency check timed out'))
       }
-    }, probe ? 12_000 : 5_000)
+    }, probe ? 16_000 : 5_000)
 
     const sent = sendMessage({
       type: 'terminal-diagnostics-request',
@@ -213,11 +256,15 @@ export default function ConnectionMenu({
         setDiagnostics((prev) => {
           const incoming = message.diagnostics
           const sameSession = prev && prev.sessionId === incoming.sessionId
+          const hasIncomingProbe = Boolean(incoming.controlProbe || incoming.ptyProbe || incoming.remoteHost)
           return {
             ...incoming,
             controlProbe: incoming.controlProbe ?? (sameSession ? prev.controlProbe : undefined),
             ptyProbe: incoming.ptyProbe ?? (sameSession ? prev.ptyProbe : undefined),
             remoteHost: incoming.remoteHost ?? (sameSession ? prev.remoteHost : undefined),
+            probedAt: hasIncomingProbe
+              ? (incoming.probedAt ?? incoming.measuredAt ?? Date.now())
+              : (sameSession ? prev.probedAt : undefined),
           }
         })
         setProbing(false)
@@ -257,6 +304,22 @@ export default function ConnectionMenu({
     return () => clearInterval(timer)
   }, [open, sessionId, connectionStatus, requestDiagnostics])
 
+  const probedAtRef = useRef<number | undefined>(undefined)
+  probedAtRef.current = diagnostics?.probedAt
+
+  // Auto-probe SSH & remote host shortly after opening popover on remote sessions when untested or stale (>60s)
+  useEffect(() => {
+    if (!open || !sessionId || !session?.remote || connectionStatus !== 'connected') return
+    const timer = setTimeout(() => {
+      if (pendingDiagRef.current?.probe) return
+      const lastProbed = probedAtRef.current
+      if (!lastProbed || Date.now() - lastProbed > PROBE_AUTO_REFRESH_MS) {
+        requestDiagnostics(true)
+      }
+    }, AUTO_PROBE_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [open, sessionId, session?.remote, connectionStatus, requestDiagnostics])
+
   const triggerReconnect = useCallback((scope: TerminalReconnectScope) => {
     if (!sessionId || connectionStatus !== 'connected') return
     const requestId = ++nextReqIdRef.current
@@ -288,9 +351,15 @@ export default function ConnectionMenu({
   const sessionMap = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions])
 
   const isRemote = session?.remote === true
-  const latestSshProbe = diagnostics?.ptyProbe?.state !== 'no-socket' && diagnostics?.ptyProbe
-    ? diagnostics.ptyProbe
-    : diagnostics?.controlProbe
+  const probeNow = diagnostics?.measuredAt ?? Date.now()
+  const probesFresh = isProbeFresh(diagnostics, probeNow)
+  const freshControlProbe = probesFresh ? diagnostics?.controlProbe : undefined
+  const freshPtyProbe = probesFresh ? diagnostics?.ptyProbe : undefined
+  const latestSshProbe = pickWorstSshProbe(freshControlProbe, freshPtyProbe)
+  const hasFreshSshProbe = Boolean(latestSshProbe)
+  const probeAgeSec = diagnostics?.probedAt
+    ? Math.max(0, Math.round((probeNow - diagnostics.probedAt) / 1000))
+    : null
 
   const wsHealth = getWebSocketHealthSnapshot()
 
@@ -299,17 +368,20 @@ export default function ConnectionMenu({
     wsRttMs,
     wsOverloads: wsHealth.overloads,
     wsStalls: wsHealth.stalls,
+    wsBufferedAmount: wsHealth.bufferedAmount,
+    hostStatus: isRemote ? hostStatus : undefined,
     diagnostics,
     browser: browserPerf,
-  }), [connectionStatus, wsRttMs, wsHealth.overloads, wsHealth.stalls, diagnostics, browserPerf])
+    now: probeNow,
+  }), [connectionStatus, wsRttMs, wsHealth.overloads, wsHealth.stalls, wsHealth.bufferedAmount, isRemote, hostStatus, diagnostics, browserPerf, probeNow])
 
   const dotClass = useMemo(() => {
     if (connectionStatus === 'disconnected') return 'bg-red-400'
     if (connectionStatus !== 'connected') return 'bg-amber-400 animate-pulse'
     if (verdict.severity === 'bad') return 'bg-red-400'
-    const sev = probeSeverity(latestSshProbe)
+    const sev = getProbeSeverity(latestSshProbe)
     if (sev === 'bad') return 'bg-red-400'
-    if (verdict.severity === 'warn' || sev === 'warn' || (wsRttMs !== null && wsRttMs >= 200)) return 'bg-amber-400'
+    if (verdict.severity === 'warn' || sev === 'warn' || (wsRttMs !== null && wsRttMs >= WS_RTT_WARN_MS)) return 'bg-amber-400'
     return 'bg-emerald-400'
   }, [connectionStatus, latestSshProbe, wsRttMs, verdict.severity])
 
@@ -325,11 +397,15 @@ export default function ConnectionMenu({
         return t('SSH timeout')
       }
     }
+    if (isRemote && hostStatus && (!hostStatus.ok || (hostStatus.consecutiveFailures ?? 0) >= 1)) {
+      const err = (hostStatus.error ?? hostStatus.lastError ?? '').toLowerCase()
+      return err.includes('timed out') || err.includes('timeout') ? t('SSH timeout') : t('Host error')
+    }
     if (wsRttMs !== null) {
       return `${wsRttMs}ms`
     }
     return compact ? '' : t('Connected')
-  }, [connectionStatus, isRemote, latestSshProbe, wsRttMs, compact, t])
+  }, [connectionStatus, isRemote, latestSshProbe, hostStatus, wsRttMs, compact, t])
 
   const popoverPosition = placement === 'up'
     ? 'bottom-full right-0 mb-2'
@@ -340,17 +416,29 @@ export default function ConnectionMenu({
   const streamMetrics = diagnostics?.stream
   const remoteHost = diagnostics?.remoteHost
 
+  const remoteSshUntested = isRemote && verdict.layer === 'ok' && !hasFreshSshProbe
   const verdictBadgeClass = verdict.severity === 'bad'
     ? 'border-red-500/40 bg-red-500/10 text-red-300'
     : verdict.severity === 'warn'
       ? 'border-amber-500/40 bg-amber-500/10 text-approval'
-      : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+      : remoteSshUntested
+        ? 'border-border bg-surface text-secondary'
+        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
 
   const verdictDotClass = verdict.severity === 'bad'
     ? 'bg-red-400'
     : verdict.severity === 'warn'
       ? 'bg-amber-400'
-      : 'bg-emerald-400'
+      : remoteSshUntested
+        ? 'bg-muted'
+        : 'bg-emerald-400'
+
+  const displayVerdictTitle = remoteSshUntested
+    ? (probing ? t('Testing SSH & remote host…') : t('Local & hub healthy — SSH not tested'))
+    : translateVerdictTitle(verdict.title, t)
+  const displayVerdictDetail = remoteSshUntested && !probing
+    ? t('Click Test latency to probe SSH and remote host')
+    : verdict.detail
 
   return (
     <div ref={containerRef} className="relative flex shrink-0 items-center">
@@ -409,11 +497,11 @@ export default function ConnectionMenu({
           >
             <div className="flex items-center gap-1.5 font-medium">
               <span aria-hidden className={`h-1.5 w-1.5 shrink-0 rounded-full ${verdictDotClass}`} />
-              <span>{translateVerdictTitle(verdict.title, t)}</span>
+              <span>{displayVerdictTitle}</span>
             </div>
-            {verdict.detail && (
+            {displayVerdictDetail && (
               <div className="mt-0.5 pl-3 font-mono text-[10px] opacity-90">
-                {verdict.detail}
+                {displayVerdictDetail}
               </div>
             )}
           </div>
@@ -452,18 +540,65 @@ export default function ConnectionMenu({
               <>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-secondary">{t('SSH Control (ctl)')}</span>
-                  <span className="font-mono tabular-nums text-primary" data-testid="diag-ctl-probe">
+                  <span
+                    className={`font-mono tabular-nums ${
+                      !probesFresh && diagnostics?.controlProbe
+                        ? 'text-muted'
+                        : getProbeSeverity(diagnostics?.controlProbe) === 'bad'
+                          ? 'text-red-300'
+                          : getProbeSeverity(diagnostics?.controlProbe) === 'warn'
+                            ? 'text-approval'
+                            : 'text-primary'
+                    }`}
+                    data-testid="diag-ctl-probe"
+                  >
                     {probing ? t('Testing…') : formatProbe(diagnostics?.controlProbe, t)}
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-secondary">{t('SSH Terminal (pty)')}</span>
-                  <span className="font-mono tabular-nums text-primary" data-testid="diag-pty-probe">
-                    {diagnostics?.ptyMultiplex === false
-                      ? t('Dedicated (no mux probe)')
-                      : probing ? t('Testing…') : formatProbe(diagnostics?.ptyProbe, t)}
+                  <span
+                    className={`font-mono tabular-nums ${
+                      !probesFresh && diagnostics?.ptyProbe
+                        ? 'text-muted'
+                        : getProbeSeverity(diagnostics?.ptyProbe) === 'bad'
+                          ? 'text-red-300'
+                          : getProbeSeverity(diagnostics?.ptyProbe) === 'warn'
+                            ? 'text-approval'
+                            : 'text-primary'
+                    }`}
+                    data-testid="diag-pty-probe"
+                  >
+                    {probing ? t('Testing…') : formatProbe(diagnostics?.ptyProbe, t)}
                   </span>
                 </div>
+                {probeAgeSec !== null && !probing && (
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-muted" data-testid="diag-probe-age">
+                    <span>{t('SSH probe age')}</span>
+                    <span className="font-mono tabular-nums">
+                      {!probesFresh
+                        ? t('{sec}s ago (stale)', { sec: probeAgeSec })
+                        : t('{sec}s ago', { sec: probeAgeSec })}
+                    </span>
+                  </div>
+                )}
+                {hostStatus && (!hostStatus.ok || (hostStatus.recentFailures ?? 0) > 0) && (
+                  <div className="flex items-center justify-between gap-2" data-testid="diag-host-poll-health">
+                    <span className="text-secondary">{t('Host poll status')}</span>
+                    <span
+                      className={`max-w-[190px] truncate font-mono tabular-nums ${
+                        !hostStatus.ok || (hostStatus.consecutiveFailures ?? 0) >= 1
+                          ? 'text-red-300'
+                          : 'text-approval'
+                      }`}
+                      title={hostStatus.error ?? hostStatus.lastError ?? ''}
+                    >
+                      {!hostStatus.ok || (hostStatus.consecutiveFailures ?? 0) >= 1
+                        ? t('{count}× failing', { count: Math.max(1, hostStatus.consecutiveFailures ?? 1) })
+                        : t('{count} recent fails', { count: hostStatus.recentFailures ?? 0 })}
+                    </span>
+                  </div>
+                )}
                 {diagnostics?.remote && (
                   <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-1.5">
                     <span className="text-secondary">{t('Host active pool')}</span>

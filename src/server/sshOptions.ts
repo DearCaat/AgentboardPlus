@@ -14,6 +14,10 @@ const DEFAULT_SSH_KEEPALIVE_INTERVAL_S = 30
 const DEFAULT_SSH_KEEPALIVE_COUNT_MAX = 6
 const DEFAULT_SSH_PROBE_TIMEOUT_MS = 8_000
 const DEFAULT_SSH_PROBE_CACHE_MS = 3_000
+const DEFAULT_DEDICATED_SSH_PROBE_TIMEOUT_MS = 12_000
+const DEFAULT_DEDICATED_SSH_PROBE_CACHE_MS = 10_000
+const DEDICATED_ECHO_SAMPLES = 3
+const DEDICATED_ECHO_CMD = 'while IFS= read -r _p; do printf "%s\n" "$_p"; done'
 
 const inflightProbes = new Map<string, Promise<RemoteChannelProbe>>()
 const recentProbes = new Map<string, { at: number; probe: RemoteChannelProbe }>()
@@ -160,12 +164,14 @@ export async function probeRemoteSshChannel(
   options: ProbeRemoteSshOptions = {},
 ): Promise<RemoteChannelProbe> {
   const spawnFn = options.spawnFn ?? Bun.spawn
-  const timeoutMs = options.timeoutMs ?? DEFAULT_SSH_PROBE_TIMEOUT_MS
-  const cacheKey = `${host}:${channel}`
+  const dedicatedPty = channel === 'pty' && !isRemoteSshMultiplexEnabled('pty')
+  const timeoutMs = options.timeoutMs ?? (dedicatedPty ? DEFAULT_DEDICATED_SSH_PROBE_TIMEOUT_MS : DEFAULT_SSH_PROBE_TIMEOUT_MS)
+  const cacheTtlMs = dedicatedPty ? DEFAULT_DEDICATED_SSH_PROBE_CACHE_MS : DEFAULT_SSH_PROBE_CACHE_MS
+  const cacheKey = `${host}:${channel}:${dedicatedPty ? 'dedicated' : 'mux'}`
   const now = performance.now()
   if (!options.bypassCache) {
     const cached = recentProbes.get(cacheKey)
-    if (cached && now - cached.at < DEFAULT_SSH_PROBE_CACHE_MS) {
+    if (cached && now - cached.at < cacheTtlMs) {
       return cached.probe
     }
     const inflight = inflightProbes.get(cacheKey)
@@ -173,6 +179,9 @@ export async function probeRemoteSshChannel(
   }
 
   const run = (async (): Promise<RemoteChannelProbe> => {
+    if (dedicatedPty) {
+      return probeDedicatedSshChannel(host, extra, spawnFn, timeoutMs)
+    }
     if (!isRemoteSshMultiplexEnabled(channel)) {
       return { ok: false, rttMs: null, state: 'no-socket' }
     }
@@ -228,6 +237,178 @@ export async function probeRemoteSshChannel(
     if (inflightProbes.get(cacheKey) === run) {
       inflightProbes.delete(cacheKey)
     }
+  }
+}
+
+async function probeDedicatedSshChannel(
+  host: string,
+  extra: string[],
+  spawnFn: typeof Bun.spawn,
+  timeoutMs: number,
+): Promise<RemoteChannelProbe> {
+  const args = [
+    'ssh',
+    '-o', 'BatchMode=yes',
+    '-o', 'ControlMaster=no',
+    '-o', 'ControlPath=none',
+    ...extra,
+    '-T',
+    host,
+    DEDICATED_ECHO_CMD,
+  ]
+  const startAll = performance.now()
+  let connectMs: number | null = null
+  const samples: number[] = []
+  let timedOut = false
+  let proc: ReturnType<typeof Bun.spawn>
+  try {
+    proc = spawnFn(args, {
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'ignore',
+      env: sanitizedTmuxEnv(),
+    })
+  } catch (err) {
+    return {
+      ok: false,
+      rttMs: null,
+      state: 'error',
+      mode: 'dedicated',
+      connectMs: null,
+      error: err instanceof Error ? err.message : 'Failed to spawn SSH probe',
+    }
+  }
+
+  const stdin = proc.stdin as { write?: (data: string) => unknown; flush?: () => unknown; end?: () => unknown } | null
+  const stdout = proc.stdout as ReadableStream<Uint8Array> | null
+  if (!stdin?.write || !stdout?.getReader) {
+    try { proc.kill?.() } catch { /* ignore */ }
+    return {
+      ok: false,
+      rttMs: null,
+      state: 'error',
+      mode: 'dedicated',
+      connectMs: null,
+      error: 'SSH probe stdio unavailable',
+    }
+  }
+
+  let abortReject: (() => void) | null = null
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    abortReject = () => reject(new Error('SSH probe timed out'))
+  })
+  const timer = setTimeout(() => {
+    timedOut = true
+    try { proc.kill?.() } catch { /* ignore */ }
+    abortReject?.()
+  }, timeoutMs)
+
+  const reader = stdout.getReader()
+  const decoder = new TextDecoder()
+  let buf = ''
+
+  const readLine = async (): Promise<string | null> => {
+    while (true) {
+      const nl = buf.indexOf('\n')
+      if (nl >= 0) {
+        const line = buf.slice(0, nl).replace(/\r$/, '')
+        buf = buf.slice(nl + 1)
+        return line
+      }
+      const chunk = await Promise.race([reader.read(), timeoutPromise])
+      if (chunk.done) {
+        if (buf.length > 0) {
+          const rest = buf.replace(/\r$/, '')
+          buf = ''
+          return rest
+        }
+        return null
+      }
+      buf += decoder.decode(chunk.value, { stream: true })
+    }
+  }
+
+  const sendAndWait = async (token: string): Promise<boolean> => {
+    stdin.write!(`${token}\n`)
+    stdin.flush?.()
+    while (true) {
+      const line = await readLine()
+      if (line === null) return false
+      if (line === token) return true
+    }
+  }
+
+  const nonce = `abp-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    const warmed = await sendAndWait(`${nonce}:w`)
+    if (!warmed) {
+      const exitCode = await Promise.race([
+        proc.exited.catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+      ])
+      return {
+        ok: false,
+        rttMs: null,
+        state: 'error',
+        mode: 'dedicated',
+        connectMs,
+        error: exitCode !== null && exitCode !== 0 ? `SSH exited with code ${exitCode}` : 'SSH probe closed unexpectedly',
+      }
+    }
+    connectMs = Math.max(0, Math.round(performance.now() - startAll))
+
+    for (let i = 0; i < DEDICATED_ECHO_SAMPLES; i++) {
+      const t0 = performance.now()
+      const matched = await sendAndWait(`${nonce}:${i}`)
+      if (!matched) {
+        const exitCode = await Promise.race([
+          proc.exited.catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+        ])
+        return {
+          ok: false,
+          rttMs: null,
+          state: 'error',
+          mode: 'dedicated',
+          connectMs,
+          error: exitCode !== null && exitCode !== 0 ? `SSH exited with code ${exitCode}` : 'SSH probe closed unexpectedly',
+        }
+      }
+      samples.push(Math.max(0, Math.round(performance.now() - t0)))
+    }
+
+    try { stdin.end?.() } catch { /* ignore */ }
+    return {
+      ok: true,
+      rttMs: Math.max(...samples),
+      state: 'ok',
+      mode: 'dedicated',
+      connectMs,
+    }
+  } catch (err) {
+    if (timedOut) {
+      return {
+        ok: false,
+        rttMs: samples.length > 0 ? Math.max(...samples) : Math.max(0, Math.round(performance.now() - startAll)),
+        state: 'timeout',
+        mode: 'dedicated',
+        connectMs,
+        error: 'SSH probe timed out',
+      }
+    }
+    return {
+      ok: false,
+      rttMs: null,
+      state: 'error',
+      mode: 'dedicated',
+      connectMs,
+      error: err instanceof Error ? err.message : 'SSH probe failed',
+    }
+  } finally {
+    clearTimeout(timer)
+    try { stdin.end?.() } catch { /* ignore */ }
+    try { void reader.cancel() } catch { /* ignore */ }
+    try { proc.kill?.() } catch { /* ignore */ }
   }
 }
 

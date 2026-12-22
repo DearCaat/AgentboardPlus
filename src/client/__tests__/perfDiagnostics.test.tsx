@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { act } from 'react'
 import * as TestRenderer from 'react-test-renderer'
-import type { RemoteHostHealthSnapshot, Session, TerminalDiagnostics } from '@shared/types'
+import type { HostStatus, RemoteHostHealthSnapshot, Session, TerminalDiagnostics } from '@shared/types'
 import ConnectionMenu from '../components/ConnectionMenu'
 import { useLocale } from '../locale'
 import { useSessionOrganizationStore } from '../stores/sessionOrganizationStore'
@@ -553,6 +553,130 @@ describe('classifyBottleneck', () => {
       })).layer,
     ).toBe('remote-host')
   })
+  test('enforces tightened SSH, connect, WS RTT, WS buffer, hostStatus, and stale probe boundaries', () => {
+    // SSH RTT: 550ms warn, 1600ms bad
+    const sshRttWarn = classifyBottleneck(makeBottleneckInput({
+      diagnostics: makeHealthyDiagnostics({ ptyProbe: { ok: true, rttMs: 550, state: 'ok' } }),
+    }))
+    expect(sshRttWarn.layer).toBe('ssh')
+    expect(sshRttWarn.severity).toBe('warn')
+
+    const sshRttBad = classifyBottleneck(makeBottleneckInput({
+      diagnostics: makeHealthyDiagnostics({ ptyProbe: { ok: true, rttMs: 1600, state: 'ok' } }),
+    }))
+    expect(sshRttBad.layer).toBe('ssh')
+    expect(sshRttBad.severity).toBe('bad')
+    expect(sshRttBad.title).toBe('SSH latency very high')
+
+    // Dedicated connectMs: 5500ms warn, 8500ms bad
+    const connectWarn = classifyBottleneck(makeBottleneckInput({
+      diagnostics: makeHealthyDiagnostics({
+        ptyProbe: { ok: true, rttMs: 40, state: 'ok', mode: 'dedicated', connectMs: 5500 },
+      }),
+    }))
+    expect(connectWarn.layer).toBe('ssh')
+    expect(connectWarn.severity).toBe('warn')
+
+    const connectBad = classifyBottleneck(makeBottleneckInput({
+      diagnostics: makeHealthyDiagnostics({
+        ptyProbe: { ok: true, rttMs: 40, state: 'ok', mode: 'dedicated', connectMs: 8500 },
+      }),
+    }))
+    expect(connectBad.layer).toBe('ssh')
+    expect(connectBad.severity).toBe('bad')
+
+    // WS RTT: 210ms warn, 850ms bad
+    const wsWarn = classifyBottleneck(makeBottleneckInput({ wsRttMs: 210 }))
+    expect(wsWarn.layer).toBe('ssh')
+    expect(wsWarn.severity).toBe('warn')
+
+    const wsBad = classifyBottleneck(makeBottleneckInput({ wsRttMs: 850 }))
+    expect(wsBad.layer).toBe('ssh')
+    expect(wsBad.severity).toBe('bad')
+
+    // wsBufferedBytes / wsBufferedAmount: 1.5 MiB warn, 4.5 MiB bad
+    const mib = 1024 * 1024
+    const bufWarnServer = classifyBottleneck(makeBottleneckInput({
+      diagnostics: makeHealthyDiagnostics({
+        stream: { unackedBytes: 0, maxUnackedBytes: mib, wsBufferedBytes: 1.5 * mib },
+      }),
+    }))
+    expect(bufWarnServer.layer).toBe('stream')
+    expect(bufWarnServer.severity).toBe('warn')
+
+    const bufBadClient = classifyBottleneck(makeBottleneckInput({
+      wsBufferedAmount: 4.5 * mib,
+    }))
+    expect(bufBadClient.layer).toBe('stream')
+    expect(bufBadClient.severity).toBe('bad')
+
+    // hostStatus: failing -> bad, intermittent -> warn
+    const hostFail = classifyBottleneck(makeBottleneckInput({
+      hostStatus: {
+        host: 'remote-host',
+        ok: false,
+        lastUpdated: new Date().toISOString(),
+        consecutiveFailures: 2,
+        error: 'ssh timed out after 12000ms',
+      },
+    }))
+    expect(hostFail.layer).toBe('ssh')
+    expect(hostFail.severity).toBe('bad')
+    expect(hostFail.title).toBe('Remote host polling failing')
+
+    const hostFlaky = classifyBottleneck(makeBottleneckInput({
+      hostStatus: {
+        host: 'remote-host',
+        ok: true,
+        lastUpdated: new Date().toISOString(),
+        recentFailures: 3,
+        lastError: 'connection reset',
+      },
+    }))
+    expect(hostFlaky.layer).toBe('ssh')
+    expect(hostFlaky.severity).toBe('warn')
+    expect(hostFlaky.title).toBe('Intermittent remote SSH failures')
+
+    // Stale probes (> 120_000ms) no longer trigger false alarms or mask live signals
+    const staleNow = 500_000
+    const staleNoAlarm = classifyBottleneck(makeBottleneckInput({
+      now: staleNow,
+      diagnostics: makeHealthyDiagnostics({
+        probedAt: staleNow - 125_000,
+        measuredAt: staleNow,
+        controlProbe: { ok: false, rttMs: null, state: 'error', error: 'old failure' },
+        ptyProbe: { ok: true, rttMs: 3200, state: 'ok' },
+        remoteHost: {
+          ok: true,
+          probeMs: 30,
+          load1: 30,
+          cpuCores: 8,
+          memUsedPct: 98,
+          diskUsedPct: 99,
+          tmuxHistoryLines: 0,
+          tmuxHistoryLimit: 2000,
+          paneCols: 80,
+          paneRows: 24,
+        },
+      }),
+    }))
+    expect(staleNoAlarm.layer).toBe('ok')
+    expect(staleNoAlarm.severity).toBe('good')
+
+    const staleDoesNotMask = classifyBottleneck(makeBottleneckInput({
+      now: staleNow,
+      wsRttMs: 210,
+      diagnostics: makeHealthyDiagnostics({
+        probedAt: staleNow - 125_000,
+        measuredAt: staleNow,
+        controlProbe: { ok: true, rttMs: 18, state: 'ok' },
+        ptyProbe: { ok: true, rttMs: 20, state: 'ok' },
+      }),
+    }))
+    expect(staleDoesNotMask.layer).toBe('ssh')
+    expect(staleDoesNotMask.severity).toBe('warn')
+    expect(staleDoesNotMask.detail).toContain('WS 210 ms')
+  })
 })
 
 describe('ConnectionMenu diagnostics panel integration', () => {
@@ -728,5 +852,168 @@ describe('ConnectionMenu diagnostics panel integration', () => {
     expect(textContent(renderer.root.findByProps({ 'data-testid': 'diag-pty-probe' }))).toBe('26 ms')
     expect(renderer.root.findByProps({ 'data-testid': 'diag-remote-host-section' })).toBeDefined()
     expect(textContent(renderer.root.findByProps({ 'data-testid': 'diag-remote-load' }))).toBe('1.75 / 8c')
+  })
+
+  function mountRemoteMenu(hostStatus?: HostStatus | null) {
+    const listeners = new Set<(msg: Record<string, unknown>) => void>()
+    const sentMessages: Array<Record<string, unknown>> = []
+    const session: Session = {
+      id: 'remote:remote-host:ops:@1',
+      name: 'ops',
+      tmuxWindow: 'ops:@1',
+      projectPath: '/tmp/ops',
+      status: 'working',
+      lastActivity: '',
+      createdAt: '',
+      source: 'managed',
+      remote: true,
+      host: 'remote-host',
+    }
+    let renderer!: TestRenderer.ReactTestRenderer
+    act(() => {
+      renderer = TestRenderer.create(
+        <ConnectionMenu
+          session={session}
+          sessions={[session]}
+          connectionStatus="connected"
+          sendMessage={(msg) => {
+            sentMessages.push(msg as Record<string, unknown>)
+            return true
+          }}
+          subscribe={(fn) => {
+            listeners.add(fn as (msg: Record<string, unknown>) => void)
+            return () => listeners.delete(fn as (msg: Record<string, unknown>) => void)
+          }}
+          onRefreshView={() => {}}
+          hostStatus={hostStatus}
+        />,
+      )
+    })
+    renderers.push(renderer)
+    const emit = (msg: Record<string, unknown>) => {
+      act(() => {
+        for (const listener of listeners) listener(msg)
+      })
+    }
+    return { renderer, sentMessages, emit }
+  }
+
+  test('shows SSH timeout and red dot on collapsed chip when hostStatus polling is failing', () => {
+    const { renderer } = mountRemoteMenu({
+      host: 'remote-host',
+      ok: false,
+      lastUpdated: new Date().toISOString(),
+      consecutiveFailures: 2,
+      error: 'ssh timed out after 12000ms',
+    })
+
+    const chip = renderer.root.findByProps({ 'data-testid': 'terminal-connection-chip' })
+    expect(textContent(chip)).toBe('SSH timeout')
+    const dot = chip.find((node) => node.type === 'span' && typeof node.props.className === 'string' && node.props.className.includes('rounded-full'))
+    expect(dot.props.className).toContain('bg-red-400')
+  })
+
+  test('shows SSH-not-tested verdict before probe returns and auto-probes after 150ms', () => {
+    const originalSetTimeout = globalThis.setTimeout
+    const originalClearTimeout = globalThis.clearTimeout
+    let capturedTimers: TimerEntry[] = []
+    let tid = 100
+    globalThis.setTimeout = ((cb: () => void, delay?: number) => {
+      const id = tid++
+      capturedTimers.push({ id, callback: cb, delay: delay ?? 0 })
+      return id as unknown as ReturnType<typeof setTimeout>
+    }) as unknown as typeof setTimeout
+    globalThis.clearTimeout = ((id: number) => {
+      capturedTimers = capturedTimers.filter((t) => t.id !== id)
+    }) as unknown as typeof clearTimeout
+
+    try {
+      const { renderer, sentMessages } = mountRemoteMenu(null)
+      act(() => {
+        renderer.root.findByProps({ 'data-testid': 'terminal-connection-chip' }).props.onClick()
+      })
+
+      expect(sentMessages[0]).toEqual({
+        type: 'terminal-diagnostics-request',
+        sessionId: 'remote:remote-host:ops:@1',
+        requestId: 1,
+        probe: false,
+      })
+      const verdict = renderer.root.findByProps({ 'data-testid': 'connection-bottleneck-verdict' })
+      expect(textContent(verdict)).toContain('Local & hub healthy — SSH not tested')
+      expect(textContent(verdict)).not.toContain('Healthy — no bottleneck detected')
+
+      const autoProbeTimer = capturedTimers.find((t) => t.delay === 150)
+      expect(autoProbeTimer).toBeDefined()
+      act(() => {
+        autoProbeTimer!.callback()
+      })
+      expect(sentMessages[1]).toEqual({
+        type: 'terminal-diagnostics-request',
+        sessionId: 'remote:remote-host:ops:@1',
+        requestId: 2,
+        probe: true,
+      })
+    } finally {
+      globalThis.setTimeout = originalSetTimeout
+      globalThis.clearTimeout = originalClearTimeout
+    }
+  })
+
+  test('surfaces bad dedicated ptyProbe even when ctlProbe is healthy', () => {
+    const { renderer, emit } = mountRemoteMenu(null)
+    act(() => {
+      renderer.root.findByProps({ 'data-testid': 'terminal-connection-chip' }).props.onClick()
+    })
+
+    const now = Date.now()
+    emit({
+      type: 'terminal-diagnostics',
+      requestId: 1,
+      diagnostics: {
+        sessionId: 'remote:remote-host:ops:@1',
+        remote: true,
+        host: 'remote-host',
+        ptyMultiplex: false,
+        controlProbe: { ok: true, rttMs: 234, state: 'ok' },
+        ptyProbe: { ok: true, rttMs: 1744, state: 'ok', mode: 'dedicated', connectMs: 4900 },
+        probedAt: now,
+        measuredAt: now,
+      },
+    })
+
+    expect(textContent(renderer.root.findByProps({ 'data-testid': 'diag-pty-probe' }))).toBe('1744 ms · connect 4.9s')
+    const chip = renderer.root.findByProps({ 'data-testid': 'terminal-connection-chip' })
+    expect(textContent(chip)).toBe('SSH 1744ms')
+    const dot = chip.find((node) => node.type === 'span' && typeof node.props.className === 'string' && node.props.className.includes('rounded-full'))
+    expect(dot.props.className).toContain('bg-red-400')
+    expect(textContent(renderer.root.findByProps({ 'data-testid': 'connection-bottleneck-verdict' }))).toContain('SSH latency very high')
+  })
+
+  test('marks probes older than 120s as stale and hides stale SSH chip label', () => {
+    const { renderer, emit } = mountRemoteMenu(null)
+    act(() => {
+      renderer.root.findByProps({ 'data-testid': 'terminal-connection-chip' }).props.onClick()
+    })
+
+    const now = Date.now()
+    emit({
+      type: 'terminal-diagnostics',
+      requestId: 1,
+      diagnostics: {
+        sessionId: 'remote:remote-host:ops:@1',
+        remote: true,
+        host: 'remote-host',
+        ptyMultiplex: true,
+        controlProbe: { ok: true, rttMs: 18, state: 'ok' },
+        ptyProbe: { ok: true, rttMs: 18, state: 'ok' },
+        probedAt: now - 130_000,
+        measuredAt: now,
+      },
+    })
+
+    expect(textContent(renderer.root.findByProps({ 'data-testid': 'diag-probe-age' }))).toContain('(stale)')
+    const chipText = textContent(renderer.root.findByProps({ 'data-testid': 'terminal-connection-chip' }))
+    expect(chipText).not.toContain('SSH 18ms')
   })
 })

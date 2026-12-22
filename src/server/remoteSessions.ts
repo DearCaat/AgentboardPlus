@@ -64,10 +64,16 @@ interface RemoteHostSnapshot extends RemoteHostCatalog {
   detachedWsSessions?: Set<string>
 }
 
+const RECENT_FAILURE_WINDOW_MS = 10 * 60_000
+
 interface RemoteHostState {
   latest?: RemoteHostSnapshot
   lastSuccessful?: RemoteHostCatalog
   consecutiveSshErrors?: number
+  consecutiveFailures?: number
+  recentFailureTimestamps?: number[]
+  lastError?: string
+  lastErrorAt?: number
   detachedWsSessions?: Set<string>
 }
 
@@ -188,13 +194,21 @@ export class RemoteSessionPoller {
         lastUpdated: new Date(state?.lastSuccessful?.updatedAt ?? 0).toISOString(),
       }
     }
-    const stale = Date.now() - snapshot.updatedAt > this.staleAfterMs
+    const now = Date.now()
+    const stale = now - snapshot.updatedAt > this.staleAfterMs
     const ok = snapshot.ok && !stale
+    const cutoff = now - RECENT_FAILURE_WINDOW_MS
+    const recentFailures = (state.recentFailureTimestamps ?? []).filter((ts) => ts >= cutoff).length
+    const consecutiveFailures = state.consecutiveFailures ?? 0
     return {
       host,
       ok,
       lastUpdated: new Date(snapshot.updatedAt).toISOString(),
       error: ok ? undefined : snapshot.error ?? (stale ? 'stale' : undefined),
+      ...(consecutiveFailures > 0 ? { consecutiveFailures } : {}),
+      ...(recentFailures > 0 ? { recentFailures } : {}),
+      ...(recentFailures > 0 && state.lastError ? { lastError: state.lastError } : {}),
+      ...(recentFailures > 0 && state.lastErrorAt ? { lastErrorAt: new Date(state.lastErrorAt).toISOString() } : {}),
     }
   }
 
@@ -229,10 +243,26 @@ export class RemoteSessionPoller {
       }
     }
 
+    const cutoff = snapshot.updatedAt - RECENT_FAILURE_WINDOW_MS
+    const recentFailureTimestamps = (previous?.recentFailureTimestamps ?? []).filter((ts) => ts >= cutoff)
+    let consecutiveFailures = 0
+    let lastError = recentFailureTimestamps.length > 0 ? previous?.lastError : undefined
+    let lastErrorAt = recentFailureTimestamps.length > 0 ? previous?.lastErrorAt : undefined
+    if (!snapshot.ok) {
+      consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1
+      recentFailureTimestamps.push(snapshot.updatedAt)
+      lastError = snapshot.error ?? previous?.lastError ?? 'Poll failed'
+      lastErrorAt = snapshot.updatedAt
+    }
+
     this.hostStates.set(snapshot.host, {
       latest: snapshot,
       lastSuccessful: snapshot.ok ? snapshot : previous?.lastSuccessful,
       consecutiveSshErrors,
+      consecutiveFailures,
+      recentFailureTimestamps,
+      lastError,
+      lastErrorAt,
       detachedWsSessions: snapshot.ok ? snapshot.detachedWsSessions : previous?.detachedWsSessions,
     })
     if (snapshot.ok) this.saveCatalog(snapshot.host, snapshot, previous?.lastSuccessful)

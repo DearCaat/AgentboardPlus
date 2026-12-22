@@ -4330,6 +4330,7 @@ async function handleDiagnosticsRequest(
     canResetHost,
     server: serverHealth,
     stream,
+    ...(probe ? { probedAt: Date.now() } : {}),
     measuredAt: Date.now(),
     ...(controlProbe ? { controlProbe } : {}),
     ...(ptyProbe ? { ptyProbe } : {}),
