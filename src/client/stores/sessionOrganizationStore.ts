@@ -47,7 +47,7 @@ interface SessionOrganizationState {
   retainedSessions: RetainedRemoteSessionView[]
   applyWorkspace: (view: WorkspaceView) => void
   switchWorkspace: (id: string) => Promise<void>
-  addWorkspaceSession: (id: string) => void
+  addWorkspaceSession: (id: string, title?: string) => void
   setWorkspaceOrder: (ids: string[]) => void
   profileId: string | null
   ready: boolean
@@ -213,11 +213,25 @@ export const useSessionOrganizationStore = create<SessionOrganizationState>((set
       set({ workspace: { ...workspace, sessionIds } })
       commit(organization)
     },
-    addWorkspaceSession: (id) => {
+    addWorkspaceSession: (id, title) => {
       const { workspace, organization } = get()
-      if (!workspace.sessionIds || workspace.sessionIds.includes(id)) return
-      set({ workspace: { ...workspace, sessionIds: [...workspace.sessionIds, id] } })
-      commit(organization)
+      const trimmed = title?.trim() ?? ''
+      const needsMembership = Boolean(workspace.sessionIds && !workspace.sessionIds.includes(id))
+      const previous = organization.sessions[id] ?? {}
+      const needsTitle = Boolean(trimmed && previous.title !== trimmed)
+      if (!needsMembership && !needsTitle) return
+      if (needsMembership && workspace.sessionIds) {
+        set({ workspace: { ...workspace, sessionIds: [...workspace.sessionIds, id] } })
+      }
+      if (needsTitle) {
+        const sessions = {
+          ...organization.sessions,
+          [id]: { ...previous, title: trimmed },
+        }
+        commit({ ...organization, sessions })
+      } else {
+        commit(organization)
+      }
     },
     profileId: null,
     ready: false,

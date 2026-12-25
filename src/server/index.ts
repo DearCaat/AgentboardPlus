@@ -137,6 +137,10 @@ import { probeRemoteHostHealth, ServerHealthMonitor } from './serverHealth'
 import { normalizePaneStartCommand } from './agentDetection'
 import { generateSessionName } from './nameGenerator'
 import { shellQuote } from './shellQuote'
+import {
+  isDuplicateTmuxSessionError,
+  pickAvailableTmuxSessionName,
+} from './workspaceTerminalName'
 import { SshTerminalProxy } from './terminal/SshTerminalProxy'
 import { normalizeCapturedHistory } from './terminal/tmuxText'
 import {
@@ -2556,7 +2560,7 @@ app.post('/api/workspace/terminals', async (c) => {
   if (directory && (!directory.startsWith('/') || /[\x00-\x1f\x7f]/.test(directory))) {
     return c.json({ error: 'Enter an absolute starting directory' }, 400)
   }
-  const created = await createWorkspaceTerminal({ host, name, directory, identify: () => boardAccess.identify(c.req.raw) })
+  const created = await createWorkspaceTerminal({ host, name, directory, identify: () => boardAccess.identify(c.req.raw), dedupeName: true })
   return created.ok ? c.json(sessionSummary(created.session)) : c.json({ error: created.error }, created.status)
 })
 
@@ -2566,8 +2570,26 @@ type WorkspaceCreation =
   | { ok: true; session: Session; identity: string }
   | { ok: false; error: string; status: 403 | 422 | 502 }
 
+async function listTmuxSessionNames(host: string): Promise<Set<string>> {
+  try {
+    const args = ['list-sessions', '-F', '#{session_name}']
+    const result = host
+      ? await runRemoteTmux(host, args)
+      : await timedSpawnAsync(['tmux', '-u', ...args], { timeout: 5_000 })
+    if (result.exitCode !== 0) return new Set()
+    return new Set(
+      result.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean),
+    )
+  } catch {
+    return new Set()
+  }
+}
+
 async function createWorkspaceTerminal({
-  host, name, directory, identify, command = workspaceShell, existingSessionId, windowName = 'shell',
+  host, name, directory, identify, command = workspaceShell, existingSessionId, windowName = 'shell', dedupeName = false,
 }: {
   host: string
   name: string
@@ -2576,6 +2598,7 @@ async function createWorkspaceTerminal({
   command?: string
   existingSessionId?: string
   windowName?: string
+  dedupeName?: boolean
 }): Promise<WorkspaceCreation> {
   try {
     if (directory) {
@@ -2588,17 +2611,43 @@ async function createWorkspaceTerminal({
     if (!currentAccess || (currentAccess.role === 'shared' && !currentAccess.hosts.includes(host))) {
       return { ok: false, error: 'This token cannot open that server', status: 403 }
     }
-    const args = [
-      existingSessionId ? 'new-window' : 'new-session', '-d', '-P', '-F',
-      buildTmuxFormat(['#{window_index}', '#{window_id}', '#{pane_current_path}', '#{session_id}', '#{pid}', '#{session_created}']),
-      ...(existingSessionId ? ['-t', existingSessionId + ':'] : ['-s', name]),
-      '-n', escapeTmuxFormatArg(windowName),
-      ...(directory ? ['-c', escapeTmuxFormatArg(directory)] : []),
-      command,
-    ]
-    const result = host
-      ? await runRemoteTmux(host, args)
-      : await timedSpawnAsync(['tmux', '-u', ...args], { timeout: 10_000 })
+    const spawnTmuxCreate = (sessionName: string) => {
+      const args = [
+        existingSessionId ? 'new-window' : 'new-session', '-d', '-P', '-F',
+        buildTmuxFormat(['#{window_index}', '#{window_id}', '#{pane_current_path}', '#{session_id}', '#{pid}', '#{session_created}']),
+        ...(existingSessionId ? ['-t', existingSessionId + ':'] : ['-s', sessionName]),
+        '-n', escapeTmuxFormatArg(windowName),
+        ...(directory ? ['-c', escapeTmuxFormatArg(directory)] : []),
+        command,
+      ]
+      return host
+        ? runRemoteTmux(host, args)
+        : timedSpawnAsync(['tmux', '-u', ...args], { timeout: 10_000 })
+    }
+    let actualName = name
+    let result = await spawnTmuxCreate(actualName)
+    if (
+      dedupeName &&
+      !existingSessionId &&
+      result.exitCode !== 0 &&
+      isDuplicateTmuxSessionError(result.stderr)
+    ) {
+      const existingNames = await listTmuxSessionNames(host)
+      existingNames.add(actualName)
+      for (let retry = 0; retry < 5; retry++) {
+        const candidate = pickAvailableTmuxSessionName(
+          name,
+          existingNames,
+          config.tmuxSession,
+          config.discoverPrefixes,
+        )
+        if (!candidate) break
+        actualName = candidate
+        existingNames.add(actualName)
+        result = await spawnTmuxCreate(actualName)
+        if (result.exitCode === 0 || !isDuplicateTmuxSessionError(result.stderr)) break
+      }
+    }
     if (result.exitCode !== 0) {
       const message = result.stderr.trim().slice(0, 400)
       return { ok: false, error: message || 'Could not create the tmux session', status: 422 }
@@ -2613,10 +2662,10 @@ async function createWorkspaceTerminal({
       db.setAppSetting(remoteSessionGrantKey(host, identity), boardGrantId)
     }
     const now = new Date()
-    const tmuxWindow = name + ':' + windowId
+    const tmuxWindow = actualName + ':' + windowId
     const session: Session = {
-      id: host ? buildRemoteSessionId(host, name, windowIndex, windowId) : tmuxWindow,
-      name,
+      id: host ? buildRemoteSessionId(host, actualName, windowIndex, windowId) : tmuxWindow,
+      name: actualName,
       tmuxWindow,
       projectPath: cwd || directory,
       source: 'external',
@@ -4185,7 +4234,12 @@ function handleMessage(
             ...currentSessions.filter((s) => s.id !== created.id),
           ])
           refreshSessions()
-          send(ws, { type: 'session-created', session: created })
+          const requestedName = typeof message.name === 'string' ? message.name.trim() : ''
+          send(ws, {
+            type: 'session-created',
+            session: created,
+            ...(requestedName && requestedName !== created.name ? { requestedName } : {}),
+          })
         } catch (error) {
           send(ws, {
             type: 'error',

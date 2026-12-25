@@ -16,7 +16,7 @@ interface WorkspaceDialogProps {
   onClose: () => void
   onAgentSession: () => void
   onManageTokens?: () => void
-  onCreated: (session: Session) => void
+  onCreated: (session: Session, requestedName?: string) => void
 }
 
 export default function WorkspaceDialog({
@@ -73,7 +73,7 @@ export default function WorkspaceDialog({
         setAlias('')
         setMode('terminal')
       } else {
-        onCreated(result as Session)
+        onCreated(result as Session, name.trim())
         onClose()
       }
     } catch (failure) {

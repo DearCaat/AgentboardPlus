@@ -5219,6 +5219,52 @@ describe('server fetch handlers', () => {
     }
   })
 
+  test('POST /api/workspace/terminals deduplicates duplicate local tmux session names', async () => {
+    const { serveOptions } = await loadIndex()
+    const fallbackSpawn = spawnSyncImpl
+    const attemptedCreates: string[] = []
+    spawnSyncImpl = ((cmd, opts) => {
+      if (!Array.isArray(cmd) || cmd[0] !== 'tmux') return fallbackSpawn(cmd, opts)
+      if (cmd.includes('list-sessions')) {
+        return { exitCode: 0, stdout: Buffer.from('ops\nops-2\n'), stderr: Buffer.alloc(0) } as ReturnType<typeof Bun.spawnSync>
+      }
+      if (cmd.includes('new-session')) {
+        const sIndex = cmd.indexOf('-s')
+        const sessionName = sIndex >= 0 ? String(cmd[sIndex + 1] ?? '') : ''
+        attemptedCreates.push(sessionName)
+        if (sessionName === 'ops' || sessionName === 'ops-2') {
+          return {
+            exitCode: 1,
+            stdout: Buffer.alloc(0),
+            stderr: Buffer.from(`duplicate session: ${sessionName}`),
+          } as ReturnType<typeof Bun.spawnSync>
+        }
+        return {
+          exitCode: 0,
+          stdout: Buffer.from(tmuxLine('0', '@3', '/tmp', '$3', '1234', '1700000000') + '\n'),
+          stderr: Buffer.alloc(0),
+        } as ReturnType<typeof Bun.spawnSync>
+      }
+      return fallbackSpawn(cmd, opts)
+    }) as typeof Bun.spawnSync
+
+    const server = {} as Bun.Server<unknown>
+    const response = await serveOptions.fetch!.call(server, new Request('http://localhost/api/workspace/terminals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: '', name: 'ops', directory: '' }),
+    }), server)
+
+    expect(response?.status).toBe(200)
+    const body = await response?.json() as { id: string; name: string; tmuxWindow: string }
+    expect(body).toMatchObject({
+      id: 'ops-3:@3',
+      name: 'ops-3',
+      tmuxWindow: 'ops-3:@3',
+    })
+    expect(attemptedCreates).toEqual(['ops', 'ops-3'])
+  })
+
   test('server-info returns tailscale ip when available', async () => {
     spawnSyncImpl = ((...args: Parameters<typeof Bun.spawnSync>) => {
       const command = Array.isArray(args[0]) ? args[0] : [String(args[0])]

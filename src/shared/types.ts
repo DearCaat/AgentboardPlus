@@ -242,7 +242,7 @@ export type ServerMessage = (
   | { type: 'pr-status'; infos: PrInfo[] }
   | { type: 'sessions'; sessions: Session[] }
   | { type: 'session-update'; session: Session }
-  | { type: 'session-created'; session: Session }
+  | { type: 'session-created'; session: Session; requestedName?: string }
   | { type: 'session-removed'; sessionId: string }
   | { type: 'host-status'; hosts: HostStatus[] }
   | { type: 'agent-sessions'; active: AgentSession[]; hibernating: AgentSession[]; history: AgentSession[] }

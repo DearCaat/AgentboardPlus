@@ -7,6 +7,7 @@ import SettingsModal from '../components/SettingsModal'
 import SidebarControls from '../components/SidebarControls'
 import SessionDrawer from '../components/SessionDrawer'
 import SessionRecovery from '../components/history/SessionRecovery'
+import { useSessionOrganizationStore } from '../stores/sessionOrganizationStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useThemeStore } from '../stores/themeStore'
@@ -1776,5 +1777,178 @@ describe('App', () => {
     expect(sessions).toHaveLength(1)
     expect(sessions[0]?.id).toBe('session-2')
     expect(sessions[0]?.status).toBe('permission')
+  })
+
+  test('WorkspaceDialog passes requestedName alongside deduped session on create', async () => {
+    const originalFetch = globalThis.fetch
+    const createdSession: Session = {
+      ...baseSession,
+      id: 'ops-2:@1',
+      name: 'ops-2',
+      tmuxWindow: 'ops-2:@1',
+      source: 'external',
+    }
+    const onCreatedCalls: Array<{ session: Session; requestedName?: string }> = []
+    let closeCalls = 0
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === '/api/workspace') {
+        return new Response(JSON.stringify({ hosts: [], canAddRemoteHosts: false, localAllowed: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url === '/api/workspace/terminals') {
+        return new Response(JSON.stringify(createdSession), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }) as typeof globalThis.fetch
+
+    try {
+      let renderer!: TestRenderer.ReactTestRenderer
+      await act(async () => {
+        renderer = TestRenderer.create(
+          <WorkspaceDialog
+            onClose={() => { closeCalls++ }}
+            onAgentSession={() => {}}
+            onCreated={(session, requestedName) => {
+              onCreatedCalls.push({ session, requestedName })
+            }}
+          />,
+          {
+            createNodeMock: (element) => (element.type === 'dialog' ? { showModal: () => {} } : null),
+          }
+        )
+      })
+      activeRenderer = renderer
+
+      const inputs = renderer.root.findAllByType('input')
+      const nameInput = inputs.find((node) => node.props.placeholder === 'my-work')
+      expect(nameInput).toBeDefined()
+
+      act(() => {
+        nameInput!.props.onChange({ target: { value: '  ops  ' } })
+      })
+
+      const form = renderer.root.findByType('form')
+      await act(async () => {
+        await form.props.onSubmit({ preventDefault: () => {} })
+      })
+
+      expect(onCreatedCalls).toEqual([{ session: createdSession, requestedName: 'ops' }])
+      expect(closeCalls).toBe(1)
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+  })
+
+  test('App records requestedName as display title when created session name is deduped', async () => {
+    const originalFetch = globalThis.fetch
+    const putBodies: Array<Record<string, unknown>> = []
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url === '/api/access') {
+        return new Response(JSON.stringify({ role: 'admin', profileId: 'admin', canManageTokens: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url === '/api/workspace') {
+        return new Response(JSON.stringify({ hosts: [], canAddRemoteHosts: false, localAllowed: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url === '/api/workspace/organization' && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({
+          groups: [],
+          sessions: {},
+          workspace: { id: 'default', sessionIds: null },
+          workspaces: [{ id: 'default', name: 'All' }],
+          retainedSessions: [],
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (init?.method === 'PUT') {
+        putBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>)
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof globalThis.fetch
+
+    try {
+      let renderer!: TestRenderer.ReactTestRenderer
+      await act(async () => {
+        renderer = TestRenderer.create(<App />, {
+          createNodeMock: (element) => (element.type === 'dialog' ? { showModal: () => {} } : null),
+        })
+        await Promise.resolve()
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+      activeRenderer = renderer
+
+      const dedupedAgent: Session = { ...baseSession, id: 'session-ops-2', name: 'ops-2' }
+      act(() => {
+        subscribeListener?.({ type: 'session-created', session: dedupedAgent, requestedName: 'ops' })
+      })
+      expect(useSessionOrganizationStore.getState().organization.sessions['session-ops-2']).toEqual({ title: 'ops' })
+
+      const exactAgent: Session = { ...baseSession, id: 'session-exact', name: 'exact' }
+      act(() => {
+        subscribeListener?.({ type: 'session-created', session: exactAgent, requestedName: 'exact' })
+      })
+      expect(useSessionOrganizationStore.getState().organization.sessions['session-exact']).toBeUndefined()
+
+      // Also verify WorkspaceDialog onCreated -> App path
+      act(() => {
+        getKeyHandler()({
+          key: 'n',
+          code: 'KeyN',
+          ctrlKey: true,
+          shiftKey: true,
+          altKey: false,
+          metaKey: false,
+          defaultPrevented: false,
+          preventDefault: () => {},
+        } as KeyboardEvent)
+      })
+      const modal = renderer.root.findByType(WorkspaceDialog)
+      const dedupedTerminal: Session = {
+        ...baseSession,
+        id: 'ops-3:@2',
+        name: 'ops-3',
+        tmuxWindow: 'ops-3:@2',
+        source: 'external',
+      }
+      act(() => {
+        modal.props.onCreated(dedupedTerminal, 'ops')
+      })
+      expect(useSessionOrganizationStore.getState().organization.sessions['ops-3:@2']).toEqual({ title: 'ops' })
+
+      await act(async () => {
+        await Promise.resolve()
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+      expect(putBodies.length).toBe(2)
+    } finally {
+      globalThis.fetch = originalFetch
+      useSessionOrganizationStore.setState({
+        profileId: null,
+        ready: false,
+        available: false,
+        error: null,
+        workspace: { id: 'default', sessionIds: null },
+        workspaces: [{ id: 'default', name: 'All' }],
+        retainedSessions: [],
+        organization: { groups: [], sessions: {} },
+      })
+    }
   })
 })

@@ -366,7 +366,10 @@ export default function App() {
         if (!currentSessions.some((s) => s.id === message.session.id)) {
           setSessions([message.session, ...currentSessions])
         }
-        useSessionOrganizationStore.getState().addWorkspaceSession(message.session.id)
+        const displayTitle = message.requestedName && message.requestedName !== message.session.name
+          ? message.requestedName
+          : undefined
+        useSessionOrganizationStore.getState().addWorkspaceSession(message.session.id, displayTitle)
         setSelectedSessionId(message.session.id)
         addRecentPath(message.session.projectPath)
 
@@ -1121,7 +1124,7 @@ export default function App() {
             setIsWorkspaceOpen(false)
             setIsTokenManagerOpen(true)
           } : undefined}
-          onCreated={(session) => {
+          onCreated={(session, requestedName) => {
             const current = useSessionStore.getState().sessions
             setSessions([session, ...current.filter((entry) => entry.id !== session.id)])
             const settings = useSettingsStore.getState()
@@ -1132,7 +1135,8 @@ export default function App() {
             if (settings.projectFilters.length && !settings.projectFilters.includes(session.projectPath)) {
               settings.setProjectFilters([...settings.projectFilters, session.projectPath])
             }
-            useSessionOrganizationStore.getState().addWorkspaceSession(session.id)
+            const displayTitle = requestedName && requestedName !== session.name ? requestedName : undefined
+            useSessionOrganizationStore.getState().addWorkspaceSession(session.id, displayTitle)
             setSelectedSessionId(session.id)
           }}
         />
