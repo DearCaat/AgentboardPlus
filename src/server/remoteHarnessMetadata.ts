@@ -145,48 +145,115 @@ def latest_response(config, cwd, session_id):
     path = Path(config) / "projects" / slug / (session_id + ".jsonl")
     return response_from_transcript(path, session_id)
 
+def _parse_iso_ms(timestamp):
+    if not isinstance(timestamp, str) or not timestamp:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        return dt.timestamp() * 1000.0
+    except ValueError:
+        return None
+
+def _ms_to_iso_z(ms):
+    dt = datetime.datetime.fromtimestamp(float(ms) / 1000.0, tz=datetime.timezone.utc)
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+def _has_nonempty_text(content, allowed_types):
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, str) and block.strip():
+                return True
+            if (isinstance(block, dict)
+                and (not allowed_types or block.get("type") in allowed_types)
+                and isinstance(block.get("text"), str)
+                and block["text"].strip()):
+                return True
+    return False
+
+def _extract_response_timestamp(line, session_id):
+    try:
+        entry = json.loads(line)
+        if not isinstance(entry, dict):
+            return None
+        entry_type = entry.get("type")
+        if (entry_type == "PLANNER_RESPONSE" and entry.get("source") == "MODEL"
+            and entry.get("synthetic_reason") is None
+            and isinstance(entry.get("content"), str) and entry["content"].strip()):
+            timestamp = entry.get("created_at")
+            return timestamp if _parse_iso_ms(timestamp) is not None else None
+        if entry_type == "response_item":
+            message = entry.get("payload")
+            if not isinstance(message, dict) or message.get("type") != "message" or message.get("role") != "assistant":
+                return None
+            if not _has_nonempty_text(message.get("content"), ("output_text",)):
+                return None
+        elif entry_type == "event_msg":
+            payload = entry.get("payload")
+            if not isinstance(payload, dict):
+                return None
+            ptype = payload.get("type")
+            if ptype == "item_completed":
+                item = payload.get("item")
+                if not isinstance(item, dict) or item.get("type") != "AgentMessage":
+                    return None
+                has_text = (
+                    (isinstance(item.get("text"), str) and bool(item["text"].strip()))
+                    or _has_nonempty_text(item.get("content"), ("Text", "text", "output_text"))
+                )
+                if not has_text:
+                    return None
+            elif ptype == "agent_message":
+                msg = payload.get("message")
+                if not isinstance(msg, str) or not msg.strip():
+                    return None
+            else:
+                return None
+        elif (entry_type == "assistant" and entry.get("sessionId") == session_id
+              and not entry.get("isSidechain")):
+            message = entry.get("message")
+            if not isinstance(message, dict) or not _has_nonempty_text(message.get("content"), ("text",)):
+                return None
+        else:
+            return None
+        timestamp = entry.get("timestamp")
+        return timestamp if _parse_iso_ms(timestamp) is not None else None
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return None
+
 def response_from_transcript(path, session_id):
+    chunk_size = 2 * 1024 * 1024
+    max_scan = 16 * 1024 * 1024
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return None
-            offset = max(0, info.st_size - 2 * 1024 * 1024)
-            stream.seek(offset)
-            lines = stream.read(2 * 1024 * 1024).split(b"\n")
-            if offset:
-                lines = lines[1:]
-        for line in reversed(lines):
-            try:
-                entry = json.loads(line)
-                if (entry.get("type") == "PLANNER_RESPONSE" and entry.get("source") == "MODEL"
-                    and entry.get("synthetic_reason") is None
-                    and isinstance(entry.get("content"), str) and entry["content"].strip()):
-                    timestamp = entry.get("created_at")
-                    if isinstance(timestamp, str) and datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).tzinfo:
-                        return timestamp
-                    continue
-                if entry.get("type") == "response_item":
-                    message = entry["payload"]
-                    if (message.get("type") != "message" or message.get("role") != "assistant"
-                        or message.get("phase") == "commentary"):
-                        continue
-                    text_type = "output_text"
-                elif (entry.get("type") == "assistant" and entry.get("sessionId") == session_id
-                      and not entry.get("isSidechain")):
-                    message = entry["message"]
-                    text_type = "text"
+            pos = info.st_size
+            scanned = 0
+            carry = b""
+            while pos > 0 and scanned < max_scan:
+                read_len = min(chunk_size, pos, max_scan - scanned)
+                pos -= read_len
+                scanned += read_len
+                stream.seek(pos)
+                buf = stream.read(read_len) + carry
+                parts = buf.split(b"\n")
+                if pos > 0:
+                    carry = parts[0]
+                    lines = parts[1:]
                 else:
-                    continue
-                if not any(isinstance(block, dict) and block.get("type") == text_type
-                           and isinstance(block.get("text"), str) and block["text"].strip()
-                           for block in message["content"]):
-                    continue
-                timestamp = entry["timestamp"]
-                if datetime.datetime.fromisoformat(timestamp.replace("Z", "+00:00")).tzinfo:
-                    return timestamp
-            except (TypeError, ValueError, AttributeError, KeyError):
-                continue
+                    carry = b""
+                    lines = parts
+                for line in reversed(lines):
+                    if not line:
+                        continue
+                    ts = _extract_response_timestamp(line, session_id)
+                    if ts is not None:
+                        return ts
     except OSError:
         pass
     return None
@@ -463,10 +530,46 @@ def resolve_codex_prefix(pid, prefix):
         return next(iter(strict_locks))
     return None
 
+def codex_response_from_history_db(sqlite_base, session_id):
+    try:
+        database = latest_versioned_sqlite(sqlite_base, "thread_history", 1)
+        if not database.exists():
+            return None
+        con = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
+        try:
+            rows = con.execute(
+                "SELECT completed_at_ms, created_at_ms, item_json FROM thread_items "
+                "WHERE thread_id = ? AND item_type = 'agentMessage' "
+                "ORDER BY rollout_ordinal DESC LIMIT 20",
+                (session_id,),
+            ).fetchall()
+        finally:
+            con.close()
+        for completed_ms, created_ms, raw in rows:
+            try:
+                item = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(item, dict):
+                continue
+            has_text = (
+                (isinstance(item.get("text"), str) and bool(item["text"].strip()))
+                or _has_nonempty_text(item.get("content"), ("Text", "text", "output_text"))
+            )
+            if not has_text:
+                continue
+            ms = completed_ms if isinstance(completed_ms, (int, float)) and completed_ms > 0 else created_ms
+            if isinstance(ms, (int, float)) and ms > 0:
+                return _ms_to_iso_z(ms)
+    except (OSError, TypeError, ValueError, sqlite3.Error):
+        pass
+    return None
+
 def codex_response(pid, session_id):
     sqlite_base, _, _ = codex_dirs_and_cwd(pid)
     if not sqlite_base:
         return None
+    rollout_ts = None
     try:
         database = latest_versioned_sqlite(sqlite_base, "state", 5)
         con = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.05)
@@ -477,10 +580,17 @@ def codex_response(pid, session_id):
         if row:
             path = Path(row[0])
             if path.is_absolute() and path.name.endswith("-" + session_id + ".jsonl"):
-                return response_from_transcript(path, session_id)
+                rollout_ts = response_from_transcript(path, session_id)
     except (OSError, TypeError, ValueError, sqlite3.Error):
         pass
-    return None
+    history_ts = codex_response_from_history_db(sqlite_base, session_id)
+    if rollout_ts and history_ts:
+        r_ms = _parse_iso_ms(rollout_ts)
+        h_ms = _parse_iso_ms(history_ts)
+        if h_ms is not None and (r_ms is None or h_ms > r_ms):
+            return history_ts
+        return rollout_ts
+    return rollout_ts or history_ts
 
 def antigravity_home(pid):
     home = (os.environ.get("AGENTBOARD_ANTIGRAVITY_HOME")
@@ -737,14 +847,16 @@ for pane, (pane_pid, pid, home) in selected_agy.items():
         first_locks = agy_locks_before.get(pid, set())
         second_locks = agy_locks_after.get(pid, set())
         session_id = None
+        from_hint = False
         if len(first_locks) == 1 and first_locks == second_locks:
             session_id = next(iter(first_locks))
         elif not first_locks and not second_locks:
             hint = agy_panes.get(pane)
             if isinstance(hint, str) and uuid.fullmatch(hint):
                 session_id = hint
+                from_hint = True
         response = agy_response(home, session_id) if session_id else None
-        agy_identities[pane] = {"pid": pid, "sessionId": session_id, "lastResponseAt": response}
+        agy_identities[pane] = {"pid": pid, "sessionId": session_id, "lastResponseAt": response, "fromHint": from_hint}
 agy_owners = defaultdict(set)
 for item in agy_identities.values():
     if item["sessionId"]:
@@ -789,12 +901,15 @@ for pane, item in agy_identities.items():
     if item["sessionId"] and len(agy_owners[item["sessionId"]]) > 1:
         item["sessionId"] = None
         item["lastResponseAt"] = None
-    result[pane] = {
+    entry = {
         "agentType": "antigravity",
         "sessionId": item["sessionId"],
         "lastResponseAt": item["lastResponseAt"],
         "launchFlags": extract_launch_flags("antigravity", argv_map.get(item["pid"])),
     }
+    if item.get("fromHint") and item["sessionId"]:
+        entry["fromHint"] = True
+    result[pane] = entry
 print(json.dumps(result))
 `
 
@@ -857,12 +972,13 @@ export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<st
         (session.agentType && !remoteHarnessTypes.has(session.agentType))) continue
     const entry = identities[pane]
     if (entry !== null && typeof entry !== 'object') continue
-    const { agentType, sessionId, resolvedFromPrefix, lastResponseAt, launchFlags } = (entry ?? {}) as {
+    const { agentType, sessionId, resolvedFromPrefix, lastResponseAt, launchFlags, fromHint } = (entry ?? {}) as {
       agentType?: unknown
       sessionId?: unknown
       resolvedFromPrefix?: unknown
       lastResponseAt?: unknown
       launchFlags?: unknown
+      fromHint?: unknown
     }
     const detectedType = typeof agentType === 'string' && remoteHarnessTypes.has(agentType as NonNullable<Session['agentType']>)
       ? agentType as NonNullable<Session['agentType']>
@@ -889,6 +1005,7 @@ export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<st
         (prefixClaimPanes.get(sessionId.toLowerCase())?.size ?? 0) <= 1
       if (canAdoptFromPrefix) {
         session.codexFooterSessionId = sessionId
+        session.liveAgentSessionId = sessionId
         session.agentSessionId = sessionId
         session.lastResponseAt = validResponseAt
         continue
@@ -898,6 +1015,10 @@ export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<st
     if (typeof sessionId !== 'string' || !fullUuidRe.test(sessionId)) continue
     const changed = session.agentSessionId !== sessionId
     session.agentSessionId = sessionId
+    if (session.agentType === 'claude' || session.agentType === 'claude-rp' ||
+        (session.agentType === 'antigravity' && fromHint !== true)) {
+      session.liveAgentSessionId = sessionId
+    }
     if (validResponseAt) {
       session.lastResponseAt = validResponseAt
     } else if (changed) {

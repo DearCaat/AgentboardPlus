@@ -84,6 +84,42 @@ describe('eventTaxonomy', () => {
     expect(assistantMessage[0]?.source.payloadType).toBe('assistant_message')
   })
 
+  test('normalizes Codex event_msg item_completed AgentMessage with async delivery and Text content', () => {
+    const events = normalizeAgentLogEntry({
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        item: {
+          type: 'AgentMessage',
+          phase: 'final_answer',
+          delivery: 'async',
+          content: [{ type: 'Text', text: 'async reply' }],
+        },
+      },
+    })
+    expect(events).toEqual([
+      {
+        kind: 'message',
+        role: 'assistant',
+        text: 'async reply',
+        source: {
+          family: 'codex',
+          rawType: 'event_msg',
+          payloadType: 'item_completed',
+        },
+      },
+    ])
+
+    const nonAgent = normalizeAgentLogEntry({
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        item: { type: 'Reasoning', content: [{ type: 'Text', text: 'internal' }] },
+      },
+    })
+    expect(nonAgent).toEqual([])
+  })
+
   test('normalizes Codex event_msg agent_message as an assistant turn', () => {
     // Real Codex emits the assistant turn as `agent_message`, not
     // `assistant_message`. It must resolve to role 'assistant' rather than

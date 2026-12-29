@@ -607,6 +607,7 @@ async function captureRemotePaneStatus(
     if (thread) {
       session.codexFooterShortId = undefined
       session.codexFooterSessionId = thread
+      session.liveAgentSessionId = thread
       if (thread === codexIds[pane]) continue
       session.agentSessionId = thread
       session.lastResponseAt = undefined
@@ -619,9 +620,11 @@ async function captureRemotePaneStatus(
     const currentId = session.agentSessionId ?? codexIds[pane]
     if (currentId && currentId.toLowerCase().startsWith(shortId.toLowerCase() + '-')) {
       session.codexFooterSessionId = currentId
+      session.liveAgentSessionId = currentId
       continue
     }
     session.codexFooterSessionId = undefined
+    session.liveAgentSessionId = undefined
     session.lastResponseAt = undefined
     if (session.agentSessionId && !session.agentSessionId.toLowerCase().startsWith(shortId.toLowerCase() + '-')) {
       session.agentSessionId = undefined
@@ -631,12 +634,25 @@ async function captureRemotePaneStatus(
   const followUpPanes = [...new Set([...Object.keys(visibleIds), ...Object.keys(visiblePrefixes)])]
   if (followUpPanes.length) {
     const cmd = remoteHarnessProbeCommand(probeMarker, followUpPanes, visibleIds, {}, visiblePrefixes)
-    const result = Bun.spawn(['ssh', ...sshOptions, host, cmd], { stdout: 'pipe', stderr: 'ignore' })
+    const result = Bun.spawn(['ssh', ...sshOptions, host, cmd], { stdout: 'pipe', stderr: 'pipe' })
     const timer = setTimeout(() => { try { result.kill?.() } catch {} }, timeoutMs)
     try {
-      const [exit, payload] = await Promise.all([result.exited, new Response(result.stdout).text()])
+      const [exit, payload, stderr] = await Promise.all([
+        result.exited,
+        new Response(result.stdout).text(),
+        new Response(result.stderr).text(),
+      ])
       const markerIndex = payload.lastIndexOf(probeMarker + '\n')
-      if (exit === 0 && markerIndex >= 0) applyRemoteHarnessMetadata(sessions, paneKeys, payload.slice(markerIndex + probeMarker.length + 1))
+      if (exit === 0 && markerIndex >= 0) {
+        applyRemoteHarnessMetadata(sessions, paneKeys, payload.slice(markerIndex + probeMarker.length + 1))
+      } else {
+        logger.warn('remote_harness_followup_probe_failed', {
+          host,
+          exitCode: exit,
+          panes: followUpPanes.length,
+          stderr: stderr.slice(0, 500),
+        })
+      }
     } finally {
       clearTimeout(timer)
     }
@@ -735,7 +751,16 @@ async function pollHost(
         session.codexIdentityPane = pane
         session.codexFooterSessionId = observed
         session.codexFooterShortId = observedShort
-        const id = observed ?? boundCodexId?.(session) ?? session.agentSessionId
+        const rawCandidate = observed ?? boundCodexId?.(session) ?? session.agentSessionId
+        const contradictsShort = Boolean(
+          observedShort &&
+          rawCandidate &&
+          !rawCandidate.toLowerCase().startsWith(observedShort.toLowerCase() + '-')
+        )
+        if (contradictsShort) {
+          session.agentSessionId = undefined
+        }
+        const id = contradictsShort ? undefined : rawCandidate
         if (pane && id && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
           session.agentSessionId = id
           codexIds[pane] = id
@@ -759,6 +784,20 @@ async function pollHost(
     detachedWsSessions,
     updatedAt: Date.now(),
   }
+}
+
+const PLAIN_SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ksh', 'tcsh', 'csh'])
+const SHELL_FALLBACK_TAIL_RE = /;\s*exec\s+(?:\\*"\\*\$\{SHELL:-[^"]*\}\\*"(?=\s|$|['"])|(?:\/\S+\/)?(?:sh|bash|zsh|fish|dash|ksh|tcsh|csh)\b)/i
+
+function isPlainShellCommand(command: string): boolean {
+  const trimmed = command.trim()
+  if (!trimmed) return false
+  const base = (trimmed.split(/\s+/)[0] ?? '').replace(/^-+/, '').split('/').pop()?.toLowerCase() ?? ''
+  return PLAIN_SHELL_NAMES.has(base)
+}
+
+function hasShellFallbackTail(command: string): boolean {
+  return SHELL_FALLBACK_TAIL_RE.test(command)
 }
 
 function parseTmuxWindows(
@@ -818,9 +857,14 @@ function parseTmuxWindows(
     const tmuxWindow = `${sessionName}:${stableId}`
     const createdAt = toIsoFromSeconds(createdRaw, now)
     const lastActivity = toIsoFromSeconds(activityRaw, now)
-    const normalizedCommand = normalizePaneStartCommand(command || '')
+    const rawStartCommand = command || ''
+    const normalizedCommand = normalizePaneStartCommand(rawStartCommand)
     const liveAgentType = inferAgentType(currentCommand ?? '')
-    const launchedAgentType = inferAgentType(normalizedCommand)
+    const exitedToFallbackShell =
+      !liveAgentType &&
+      hasShellFallbackTail(rawStartCommand) &&
+      isPlainShellCommand(currentCommand ?? '')
+    const launchedAgentType = exitedToFallbackShell ? undefined : inferAgentType(normalizedCommand)
     const agentType = liveAgentType ?? launchedAgentType
     const agentSessionId = agentType && agentType === launchedAgentType
       ? (agentType === 'antigravity'

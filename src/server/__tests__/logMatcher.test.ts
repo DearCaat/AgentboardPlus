@@ -2184,19 +2184,71 @@ describe('isToolNotificationText', () => {
 })
 
 describe('extractLastResponseTimestamp', () => {
-  test('skips newer Codex progress and tool events', async () => {
+  test('accepts non-empty Codex commentary and skips tool, reasoning, and empty entries', async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'agentboard-response-'))
     try {
       const rollout = path.join(directory, 'rollout.jsonl')
-      const responseAt = '2026-11-23T10:00:00.000Z'
+      const commentaryAt = '2026-11-24T10:00:00Z'
       const assistant = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'reply' }] }
       await fs.writeFile(rollout, [
-        { timestamp: responseAt, type: 'response_item', payload: { ...assistant, phase: 'final_answer' } },
-        { timestamp: '2026-11-24T10:00:00Z', type: 'response_item', payload: { ...assistant, phase: 'commentary' } },
+        { timestamp: '2026-11-23T10:00:00.000Z', type: 'response_item', payload: { ...assistant, phase: 'final_answer' } },
+        { timestamp: commentaryAt, type: 'response_item', payload: { ...assistant, phase: 'commentary' } },
+        { timestamp: '2026-11-25T09:00:00Z', type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: '   ' }] } },
+        { timestamp: '2026-11-25T09:30:00Z', type: 'response_item', payload: { type: 'reasoning', summary: [] } },
         { timestamp: '2026-11-25T10:00:00Z', type: 'response_item', payload: { type: 'function_call_output' } },
       ].map(entry => JSON.stringify(entry)).join('\n'))
-      expect(extractLastResponseTimestamp(rollout, 'codex')).toBe(responseAt)
+      expect(extractLastResponseTimestamp(rollout, 'codex')).toBe(commentaryAt)
       expect(extractLastResponseTimestamp(rollout, 'grok')).toBeUndefined()
+    } finally {
+      await fs.rm(directory, { force: true, recursive: true })
+    }
+  })
+
+  test('recognizes Codex async AgentMessage item_completed and event_msg agent_message', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'agentboard-response-async-'))
+    try {
+      const rollout = path.join(directory, 'rollout.jsonl')
+      const asyncAt = '2026-11-26T12:00:00.000Z'
+      await fs.writeFile(rollout, [
+        { timestamp: '2026-11-26T10:00:00.000Z', type: 'event_msg', payload: { type: 'agent_message', message: 'progress' } },
+        {
+          timestamp: asyncAt,
+          type: 'event_msg',
+          payload: {
+            type: 'item_completed',
+            item: { type: 'AgentMessage', phase: 'final_answer', delivery: 'async', content: [{ type: 'Text', text: 'delivered' }] },
+          },
+        },
+        {
+          timestamp: '2026-11-26T13:00:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'item_completed', item: { type: 'CommandExecution', content: [{ type: 'Text', text: 'output' }] } },
+        },
+      ].map(entry => JSON.stringify(entry)).join('\n'))
+      expect(extractLastResponseTimestamp(rollout, 'codex')).toBe(asyncAt)
+    } finally {
+      await fs.rm(directory, { force: true, recursive: true })
+    }
+  })
+
+  test('scans beyond 2 MB tail to recover older Codex reply', async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'agentboard-response-large-'))
+    try {
+      const rollout = path.join(directory, 'rollout.jsonl')
+      const responseAt = '2026-11-20T08:15:00.000Z'
+      const header = JSON.stringify({
+        timestamp: responseAt,
+        type: 'response_item',
+        payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: 'older reply' }] },
+      })
+      const toolLine = JSON.stringify({
+        timestamp: '2026-11-21T00:00:00.000Z',
+        type: 'response_item',
+        payload: { type: 'function_call_output', output: 'x'.repeat(4096) },
+      })
+      const padCount = 650 // ~2.7 MB > 2 MB old limit
+      await fs.writeFile(rollout, [header, ...Array.from({ length: padCount }, () => toolLine)].join('\n'))
+      expect(extractLastResponseTimestamp(rollout, 'codex')).toBe(responseAt)
     } finally {
       await fs.rm(directory, { force: true, recursive: true })
     }

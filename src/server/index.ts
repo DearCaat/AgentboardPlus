@@ -1620,11 +1620,42 @@ function remoteConversationKey(session: Session) {
 }
 
 function loadRemoteConversationId(session: Session) {
-  return session.agentType ? db.getAppSetting(remoteConversationKey(session)) ?? undefined : undefined
+  const value = session.agentType ? db.getAppSetting(remoteConversationKey(session)) : null
+  return value || undefined
+}
+
+function syncObservedRemoteConversation(session: Session) {
+  if (!session.remote || !session.remoteTmuxIdentity || !session.agentType) return
+  const key = remoteConversationKey(session)
+  const stored = db.getAppSetting(key) || undefined
+  const liveId = session.codexFooterSessionId ?? session.liveAgentSessionId
+  if (liveId) {
+    if (stored !== liveId) {
+      db.setAppSetting(key, liveId)
+    }
+    return
+  }
+  if (
+    session.agentType === 'codex' &&
+    session.codexFooterShortId &&
+    stored &&
+    !stored.toLowerCase().startsWith(`${session.codexFooterShortId.toLowerCase()}-`)
+  ) {
+    if (db.deleteAppSetting) {
+      db.deleteAppSetting(key)
+    } else {
+      db.setAppSetting(key, '')
+    }
+  }
 }
 
 function remoteConversationMetadata(session: Session) {
-  const agentSessionId = session.codexFooterSessionId ?? loadRemoteConversationId(session) ?? session.agentSessionId
+  syncObservedRemoteConversation(session)
+  const agentSessionId =
+    session.codexFooterSessionId ??
+    session.liveAgentSessionId ??
+    loadRemoteConversationId(session) ??
+    session.agentSessionId
   return { agentSessionId, lastResponseAt: agentSessionId === session.agentSessionId ? session.lastResponseAt : undefined }
 }
 

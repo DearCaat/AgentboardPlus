@@ -103,6 +103,8 @@ test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
         writeFileSync(rollout, [
           { timestamp: date, type: 'response_item', payload: { ...assistant, phase: 'final_answer' } },
           { timestamp: '2026-11-25T19:00:00Z', type: 'response_item', payload: { ...assistant, phase: 'commentary' } },
+          { timestamp: '2026-11-25T20:00:00Z', type: 'response_item', payload: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text: '   ' }] } },
+          { timestamp: '2026-11-25T21:00:00Z', type: 'response_item', payload: { type: 'function_call_output', output: 'ok' } },
         ].map(entry => JSON.stringify(entry)).join('\n'))
         database.query('INSERT INTO threads VALUES (?, ?)').run(thread, rollout)
       }
@@ -111,7 +113,7 @@ test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))(
         remoteHarnessProbeCommand('codex-test', [pane], { [pane]: id })
       const probe = Bun.spawnSync(['sh', '-c', cmd], { stdout: 'pipe', stderr: 'pipe' })
       expect(probe.exitCode).toBe(0)
-      expect(JSON.parse(probe.stdout.toString().split('\n')[1])).toEqual({ [pane]: { sessionId: id, lastResponseAt: reply, launchFlags: [] } })
+      expect(JSON.parse(probe.stdout.toString().split('\n')[1])).toEqual({ [pane]: { sessionId: id, lastResponseAt: '2026-11-25T19:00:00Z', launchFlags: [] } })
     } finally {
       processWithCustomHome.kill()
       await processWithCustomHome.exited
@@ -1938,6 +1940,215 @@ describe('applyRemoteHarnessMetadata', () => {
     // Prefix mismatch (01a27a99 does not start with 01a27a72-) must not be adopted
     expect(mismatchSession.agentSessionId).toBeUndefined()
     expect(mismatchSession.codexFooterSessionId).toBeUndefined()
+  })
+  test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))('Codex probe recognizes async AgentMessage, prefers newer of rollout vs thread_history_1.sqlite, and scans beyond 2 MB', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'agentboard-codex-history-'))
+    const executable = join(directory, 'codex')
+    symlinkSync(process.platform === 'linux' ? '/bin/sleep' : '/usr/bin/sleep', executable)
+    const proc = Bun.spawn([executable, '30'], {
+      stdout: 'ignore', stderr: 'ignore', env: { ...process.env, CODEX_HOME: directory, CODEX_SQLITE_HOME: directory },
+    })
+    try {
+      const pane = '100:@9:' + proc.pid
+      const id = '01a2bb3c-2cb2-7a11-802d-d1c5899ad56a'
+      const rollout = join(directory, 'rollout-' + id + '.jsonl')
+      const asyncAt = '2026-12-28T10:00:00.000Z'
+      const historyNewerMs = Date.parse('2026-12-28T12:34:56.789Z')
+      const padLine = JSON.stringify({
+        timestamp: '2026-12-28T11:00:00.000Z',
+        type: 'response_item',
+        payload: { type: 'function_call_output', output: 'z'.repeat(4096) },
+      })
+      writeFileSync(rollout, [
+        JSON.stringify({
+          timestamp: asyncAt,
+          type: 'event_msg',
+          payload: {
+            type: 'item_completed',
+            item: { type: 'AgentMessage', phase: 'final_answer', delivery: 'async', content: [{ type: 'Text', text: 'async answer' }] },
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-28T10:30:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'item_completed', item: { type: 'Reasoning', content: [{ type: 'Text', text: 'ignore me' }] } },
+        }),
+        ...Array.from({ length: 650 }, () => padLine),
+      ].join('\n'))
+      const stateDb = new Database(join(directory, 'state_5.sqlite'))
+      stateDb.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)')
+      stateDb.query('INSERT INTO threads VALUES (?, ?)').run(id, rollout)
+      stateDb.close()
+
+      const runProbe = () => {
+        const cmd = "tmux() { printf '%s\\n' '" + pane + "'; }; " +
+          remoteHarnessProbeCommand('codex-history', [pane], { [pane]: id })
+        const res = Bun.spawnSync(['sh', '-c', cmd], { stdout: 'pipe', stderr: 'pipe' })
+        expect(res.exitCode).toBe(0)
+        return JSON.parse(res.stdout.toString().split('\n')[1])[pane]
+      }
+
+      // Case 1: rollout-only (>2 MB away) finds async AgentMessage
+      expect(runProbe().lastResponseAt).toBe(asyncAt)
+
+      // Case 2: thread_history_1.sqlite has newer agentMessage -> picks history DB
+      const historyDb = new Database(join(directory, 'thread_history_1.sqlite'))
+      historyDb.exec('CREATE TABLE thread_items (thread_id TEXT, item_type TEXT, rollout_ordinal INTEGER, created_at_ms INTEGER, completed_at_ms INTEGER, item_json TEXT)')
+      historyDb.query('INSERT INTO thread_items VALUES (?, ?, ?, ?, ?, ?)').run(
+        id,
+        'agentMessage',
+        10,
+        historyNewerMs - 1000,
+        historyNewerMs,
+        JSON.stringify({ phase: 'final_answer', delivery: 'async', text: 'from history' }),
+      )
+      historyDb.close()
+      expect(runProbe().lastResponseAt).toBe('2026-12-28T12:34:56.789Z')
+
+      // Case 3: rollout has an even newer message -> picks rollout
+      const rolloutNewerAt = '2026-12-28T14:00:00.000Z'
+      writeFileSync(rollout, JSON.stringify({
+        timestamp: rolloutNewerAt,
+        type: 'response_item',
+        payload: { type: 'message', role: 'assistant', phase: 'commentary', content: [{ type: 'output_text', text: 'newer rollout' }] },
+      }) + '\n')
+      expect(runProbe().lastResponseAt).toBe(rolloutNewerAt)
+    } finally {
+      proc.kill()
+      await proc.exited
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('parseTmuxWindows ignores stale resume command when shell-fallback window returned to plain shell', () => {
+    const staleId = '01a27a71-bcf9-7692-ac1e-4eeef74eed91'
+    const startCmd = `"\${SHELL:-/bin/sh}" -lic 'codex resume ${staleId}'; exec "\${SHELL:-/bin/sh}" -l`
+    const escapedStartCmd = '"\"\\${SHELL:-/bin/sh}\" -lic \'codex resume ' + staleId + '\'; exec \"\\${SHELL:-/bin/sh}\" -l"'
+    const output = [
+      windowLine(['s1', '0', '@1', 'w1', '/app', '1706745600', '1706745000', startCmd]) + joinTmuxFields(['', 'bash', '1001']),
+      windowLine(['s2', '0', '@2', 'w2', '/app', '1706745600', '1706745000', startCmd]) + joinTmuxFields(['', 'zsh', '1002']),
+      windowLine(['s3', '0', '@3', 'w3', '/app', '1706745600', '1706745000', startCmd]) + joinTmuxFields(['', 'codex', '1003']),
+      windowLine(['s4', '0', '@4', 'w4', '/app', '1706745600', '1706745000', startCmd]) + joinTmuxFields(['', '', '1004']),
+      windowLine(['s5', '0', '@5', 'w5', '/app', '1706745600', '1706745000', escapedStartCmd]) + joinTmuxFields(['', 'bash', '1005']),
+    ].join('\n')
+    const sessions = parseTmuxWindows('remote-host', output, 'agentboard', [])
+    expect(sessions[0].agentType).toBeUndefined()
+    expect(sessions[0].agentSessionId).toBeUndefined()
+    expect(sessions[1].agentType).toBeUndefined()
+    expect(sessions[1].agentSessionId).toBeUndefined()
+    expect(sessions[2].agentType).toBe('codex')
+    expect(sessions[2].agentSessionId).toBe(staleId)
+    expect(sessions[3].agentType).toBe('codex')
+    expect(sessions[3].agentSessionId).toBe(staleId)
+    expect(sessions[4].agentType).toBeUndefined()
+    expect(sessions[4].agentSessionId).toBeUndefined()
+  })
+
+  test('applyRemoteHarnessMetadata sets liveAgentSessionId only for verified IDs, not fromHint', () => {
+    const codexId = '01a27a71-bcf9-7692-ac1e-4eeef74eed91'
+    const claudeId = '11111111-2222-3333-4444-555555555555'
+    const agyRealId = '22222222-3333-4444-5555-666666666666'
+    const agyHintId = '33333333-4444-5555-6666-777777777777'
+    const make = (id: string, agentType: Session['agentType'], extra: Partial<Session> = {}): Session => ({
+      id,
+      name: id,
+      tmuxWindow: id,
+      source: 'external',
+      projectPath: '/app',
+      status: 'waiting',
+      lastActivity: '2026-12-28T00:00:00.000Z',
+      createdAt: '2026-12-28T00:00:00.000Z',
+      command: '',
+      remote: true,
+      host: 'remote-host',
+      agentType,
+      ...extra,
+    })
+    const sCodex = make('s-codex', 'codex', { codexFooterShortId: '01a27a71' })
+    const sClaude = make('s-claude', 'claude')
+    const sAgyReal = make('s-agy-real', 'antigravity')
+    const sAgyHint = make('s-agy-hint', 'antigravity')
+    const paneKeys = new Map([
+      ['s-codex', '100:@1:1'],
+      ['s-claude', '100:@2:2'],
+      ['s-agy-real', '100:@3:3'],
+      ['s-agy-hint', '100:@4:4'],
+    ])
+    applyRemoteHarnessMetadata(
+      [sCodex, sClaude, sAgyReal, sAgyHint],
+      paneKeys,
+      JSON.stringify({
+        '100:@1:1': { sessionId: codexId, resolvedFromPrefix: '01a27a71' },
+        '100:@2:2': { sessionId: claudeId },
+        '100:@3:3': { agentType: 'antigravity', sessionId: agyRealId },
+        '100:@4:4': { agentType: 'antigravity', sessionId: agyHintId, fromHint: true },
+      }),
+    )
+    expect(sCodex.liveAgentSessionId).toBe(codexId)
+    expect(sClaude.liveAgentSessionId).toBe(claudeId)
+    expect(sAgyReal.liveAgentSessionId).toBe(agyRealId)
+    expect(sAgyHint.agentSessionId).toBe(agyHintId)
+    expect(sAgyHint.liveAgentSessionId).toBeUndefined()
+  })
+
+  test('pollHost drops contradicting bound codexId when previous codexFooterShortId mismatches', async () => {
+    const originalSpawn = Bun.spawn
+    const capturedCmds: string[] = []
+    const staleId = '01a27a71-bcf9-7692-ac1e-4eeef74eed91'
+    const newShort = '01a2bd38'
+    const tmuxLine = windowLine(['work', '0', '@7', 'work', '/app', '1706745600', '1706745000', 'codex']) +
+      joinTmuxFields(['', 'codex', '7007'])
+    Bun.spawn = ((args: string[]) => {
+      const cmd = args.join(' ')
+      capturedCmds.push(cmd)
+      const isList = cmd.includes('list-windows') && !cmd.includes('python3')
+      return {
+        exited: Promise.resolve(0),
+        stdout: new Response(isList ? tmuxLine : '').body,
+        stderr: new Response('').body,
+        kill() {},
+      } as unknown as ReturnType<typeof Bun.spawn>
+    }) as unknown as typeof Bun.spawn
+    try {
+      const poller = new RemoteSessionPoller({
+        hosts: ['remote-host'],
+        pollIntervalMs: 60_000,
+        timeoutMs: 4_000,
+        staleAfterMs: 30_000,
+        tmuxSessionPrefix: 'agentboard',
+        discoverPrefixes: [],
+        boundCodexId: () => staleId,
+        loadSnapshot: () => ({
+          host: 'remote-host',
+          ok: true,
+          updatedAt: Date.now(),
+          sessions: [{
+            id: 'remote:remote-host:work:@7',
+            name: 'work',
+            tmuxWindow: 'work:@7',
+            source: 'external',
+            projectPath: '/app',
+            status: 'waiting',
+            lastActivity: toIsoFromSeconds('1706745600', Date.now()),
+            createdAt: toIsoFromSeconds('1706745000', Date.now()),
+            command: 'codex',
+            remote: true,
+            host: 'remote-host',
+            remoteTmuxIdentity: '$1:1954:1706744900',
+            agentType: 'codex',
+            agentSessionId: staleId,
+            codexIdentityPane: '1954:@7:7007',
+            codexFooterShortId: newShort,
+          }],
+        }),
+      })
+      await (poller as unknown as { pollOne: (h: string) => Promise<void> }).pollOne('remote-host')
+      const probeCmd = capturedCmds.find(c => c.includes('python3')) ?? ''
+      expect(probeCmd).toContain(newShort)
+      expect(probeCmd).not.toContain(staleId)
+    } finally {
+      Bun.spawn = originalSpawn
+    }
   })
 })
 

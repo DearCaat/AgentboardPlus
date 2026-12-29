@@ -63,6 +63,8 @@ export interface Session {
   codexFooterSessionId?: string
   codexFooterShortId?: string
   codexIdentityPane?: string
+  /** Server-only live-verified harness session ID (e.g. from process lock/registry or Codex footer). */
+  liveAgentSessionId?: string
   // tmux window identity captured during enumeration: the @agentboard-*
   // window options plus the server pid (incarnation marker for the catalog's
   // stored epoch). Absent when the server is too old to expand the fields.

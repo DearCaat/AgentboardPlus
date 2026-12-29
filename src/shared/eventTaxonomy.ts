@@ -36,7 +36,7 @@ export interface NormalizedLineParseResult {
 }
 
 const TOOL_RESULT_TYPES = new Set(['tool_result', 'custom_tool_call_output'])
-const TEXT_CONTENT_TYPES = new Set(['text', 'input_text', 'output_text'])
+const TEXT_CONTENT_TYPES = new Set(['text', 'input_text', 'output_text', 'Text'])
 
 function normalizeRole(value: unknown): NormalizedEventRole {
   if (value === 'user') return 'user'
@@ -179,6 +179,26 @@ function normalizeEventMsgMessage(
 
   const payloadType = asString(payload.type)
   let role: NormalizedEventRole | null = null
+
+  if (payloadType === 'item_completed') {
+    const item = asRecord(payload.item)
+    if (!item || asString(item.type) !== 'AgentMessage') {
+      return []
+    }
+    const itemChunks = Array.from(
+      new Set([
+        ...extractTextFromContent(item.content),
+        ...extractTextFromContent(item.text),
+      ])
+    )
+    if (itemChunks.length === 0) return []
+    return itemChunks.map((text) => ({
+      kind: 'message' as const,
+      role: 'assistant' as const,
+      text,
+      source,
+    }))
+  }
 
   if (payloadType === 'user_message') {
     role = 'user'

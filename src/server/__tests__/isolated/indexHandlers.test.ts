@@ -49,6 +49,7 @@ let dbState: {
   records: Map<string, AgentSessionRecord>
   nextId: number
   setAppSettingCalls: Array<{ key: string; value: string }>
+  deleteAppSettingCalls: string[]
   setAppSettingError: Error | null
   updateSessionError:
     | ((
@@ -117,6 +118,7 @@ function resetDbState() {
     records: new Map(),
     nextId: 1,
     setAppSettingCalls: [],
+    deleteAppSettingCalls: [],
     setAppSettingError: null,
     updateSessionError: null,
     updateCalls: [],
@@ -559,6 +561,10 @@ mock.module('../../db', () => ({
       }
       dbState.appSettings.set(key, value)
       dbState.setAppSettingCalls.push({ key, value })
+    },
+    deleteAppSetting: (key: string) => {
+      dbState.appSettings.delete(key)
+      dbState.deleteAppSettingCalls.push(key)
     },
     close: () => {},
   }),
@@ -7511,5 +7517,141 @@ describe('catalog-backed kill and hibernate', () => {
     expect(result).toMatchObject({ ok: true })
     expect(catalog.get(saved.id)?.state).toBe('hibernating')
     expect(catalog.get(saved.id)?.requestedState).toBeNull()
+  })
+})
+
+describe('remote conversation binding sync', () => {
+  test('syncs board_remote_conversation to liveAgentSessionId / codexFooterSessionId and prefers live ID over stale binding', async () => {
+    const originalSpawn = Bun.spawn
+    Bun.spawn = (() => ({
+      exited: Promise.resolve(255),
+      stdout: new Response('').body,
+      stderr: new Response('offline').body,
+      kill() {},
+    }) as unknown as ReturnType<typeof Bun.spawn>) as unknown as typeof Bun.spawn
+    try {
+      configState.remoteHosts = ['remote-host']
+      const identity = '$1:100:1700000000'
+      const createdAt = '2026-12-28T00:00:00.000Z'
+      const staleId = '01a27a71-bcf9-7692-ac1e-4eeef74eed91'
+      const freshCodexId = '01a2bd38-b942-7e91-aa16-4103c068eca2'
+      const freshAgyId = '22222222-3333-4444-5555-666666666666'
+      const codexKey = 'board_remote_conversation:' + JSON.stringify(['remote-host', identity, 'work:@1', createdAt, 'codex'])
+      const agyKey = 'board_remote_conversation:' + JSON.stringify(['remote-host', identity, 'agy:@2', createdAt, 'antigravity'])
+      dbState.appSettings.set(codexKey, staleId)
+      dbState.appSettings.set(agyKey, staleId)
+      dbState.appSettings.set('remote_session_snapshot:remote-host', JSON.stringify({
+        host: 'remote-host',
+        ok: true,
+        updatedAt: Date.now(),
+        sessions: [
+          {
+            id: 'remote:remote-host:work:@1',
+            name: 'work',
+            tmuxWindow: 'work:@1',
+            source: 'external',
+            projectPath: '/app',
+            status: 'waiting',
+            lastActivity: createdAt,
+            createdAt,
+            command: 'codex',
+            remote: true,
+            host: 'remote-host',
+            remoteTmuxIdentity: identity,
+            agentType: 'codex',
+            agentSessionId: freshCodexId,
+            codexFooterSessionId: freshCodexId,
+            liveAgentSessionId: freshCodexId,
+          },
+          {
+            id: 'remote:remote-host:agy:@2',
+            name: 'agy',
+            tmuxWindow: 'agy:@2',
+            source: 'external',
+            projectPath: '/app',
+            status: 'waiting',
+            lastActivity: createdAt,
+            createdAt,
+            command: 'agy',
+            remote: true,
+            host: 'remote-host',
+            remoteTmuxIdentity: identity,
+            agentType: 'antigravity',
+            agentSessionId: freshAgyId,
+            liveAgentSessionId: freshAgyId,
+          },
+        ],
+      }))
+      const { serveOptions, registryInstance } = await loadIndex()
+      const { ws, sent } = createWs()
+      serveOptions.websocket!.message?.(ws as never, JSON.stringify({ type: 'session-refresh' }))
+      await waitFor(() => dbState.appSettings.get(codexKey) === freshCodexId)
+      expect(dbState.appSettings.get(codexKey)).toBe(freshCodexId)
+      expect(dbState.appSettings.get(agyKey)).toBe(freshAgyId)
+      const codexRow = registryInstance.sessions.find((row) => row.id === 'remote:remote-host:work:@1')
+      const agyRow = registryInstance.sessions.find((row) => row.id === 'remote:remote-host:agy:@2')
+      expect(codexRow?.agentSessionId).toBe(freshCodexId)
+      expect(agyRow?.agentSessionId).toBe(freshAgyId)
+      serveOptions.websocket!.open?.(ws as never)
+      const msg = sent.find((m) => m.type === 'sessions')
+      expect(msg && msg.type === 'sessions').toBe(true)
+      if (msg && msg.type === 'sessions') {
+        const wireCodex = msg.sessions.find((row) => row.id === 'remote:remote-host:work:@1')
+        const wireAgy = msg.sessions.find((row) => row.id === 'remote:remote-host:agy:@2')
+        expect(wireCodex?.agentSessionId).toBe(freshCodexId)
+        expect(wireAgy?.agentSessionId).toBe(freshAgyId)
+        expect('liveAgentSessionId' in (wireCodex ?? {})).toBe(false)
+        expect('liveAgentSessionId' in (wireAgy ?? {})).toBe(false)
+      }
+    } finally {
+      Bun.spawn = originalSpawn
+    }
+  })
+
+  test('deletes stale board_remote_conversation binding when codexFooterShortId contradicts it', async () => {
+    const originalSpawn = Bun.spawn
+    Bun.spawn = (() => ({
+      exited: Promise.resolve(255),
+      stdout: new Response('').body,
+      stderr: new Response('offline').body,
+      kill() {},
+    }) as unknown as ReturnType<typeof Bun.spawn>) as unknown as typeof Bun.spawn
+    try {
+      configState.remoteHosts = ['remote-host']
+      const identity = '$1:100:1700000000'
+      const createdAt = '2026-12-28T00:00:00.000Z'
+      const staleId = '01a27a71-bcf9-7692-ac1e-4eeef74eed91'
+      const codexKey = 'board_remote_conversation:' + JSON.stringify(['remote-host', identity, 'work:@3', createdAt, 'codex'])
+      dbState.appSettings.set(codexKey, staleId)
+      dbState.appSettings.set('remote_session_snapshot:remote-host', JSON.stringify({
+        host: 'remote-host',
+        ok: true,
+        updatedAt: Date.now(),
+        sessions: [{
+          id: 'remote:remote-host:work:@3',
+          name: 'work',
+          tmuxWindow: 'work:@3',
+          source: 'external',
+          projectPath: '/app',
+          status: 'waiting',
+          lastActivity: createdAt,
+          createdAt,
+          command: 'codex',
+          remote: true,
+          host: 'remote-host',
+          remoteTmuxIdentity: identity,
+          agentType: 'codex',
+          codexFooterShortId: '01a2bd38',
+        }],
+      }))
+      const { serveOptions } = await loadIndex()
+      const { ws } = createWs()
+      serveOptions.websocket!.message?.(ws as never, JSON.stringify({ type: 'session-refresh' }))
+      await waitFor(() => dbState.deleteAppSettingCalls.includes(codexKey))
+      expect(dbState.deleteAppSettingCalls).toContain(codexKey)
+      expect(dbState.appSettings.has(codexKey)).toBe(false)
+    } finally {
+      Bun.spawn = originalSpawn
+    }
   })
 })

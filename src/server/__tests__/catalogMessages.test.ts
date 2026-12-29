@@ -29,6 +29,8 @@ test('every catalog/lifecycle envelope strips media details and bounds previews'
 
 test('summary payload size is independent of media count; terminal data is untouched', () => {
   expect(sessionSummary(session).lastUserMessage).toHaveLength(250)
+  const withLiveId = sessionSummary({ ...session, liveAgentSessionId: '01a2bb3c-2cb2-7a11-802d-d1c5899ad56a' })
+  expect('liveAgentSessionId' in withLiveId).toBe(false)
   const light = sessionSummary({ ...session, media: [] })
   expect(JSON.stringify(light)).toEqual(JSON.stringify(sessionSummary(session)))
   const terminal: ServerMessage = { type: 'terminal-output', sessionId: 'a', data: '{"media":"literal terminal text"}' }

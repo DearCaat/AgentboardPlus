@@ -2012,13 +2012,27 @@ export function extractLastUserMessageFromLog(
 }
 
 /** Read the latest user-facing reply, independent of prompts, tools and log metadata. */
+function isCodexResponseEntry(entry: Record<string, unknown>): boolean {
+  if (entry.type === 'response_item') return true
+  if (entry.type === 'event_msg') {
+    const payload = entry.payload as Record<string, unknown> | undefined
+    const payloadType = payload?.type
+    if (payloadType === 'agent_message') return true
+    if (payloadType === 'item_completed') {
+      const item = payload?.item as Record<string, unknown> | undefined
+      return item?.type === 'AgentMessage'
+    }
+  }
+  return false
+}
+
 export function extractLastResponseTimestamp(logPath: string, harness: string | null): string | undefined {
   if (harness !== 'codex' && harness !== 'claude' && harness !== 'claude-rp' && harness !== 'antigravity' && harness !== 'gemini') return
-  for (const line of iterateLogLinesBackward(logPath, { maxScanBytes: 2 * 1024 * 1024 })) {
+  for (const line of iterateLogLinesBackward(logPath, { maxScanBytes: 16 * 1024 * 1024 })) {
     try {
       const entry = JSON.parse(line)
       const timestamp = harness === 'antigravity' ? entry?.created_at : entry?.timestamp
-      if (entry?.isSidechain || (harness === 'codex' && (entry?.type !== 'response_item' || entry?.payload?.phase === 'commentary')) ||
+      if (entry?.isSidechain || (harness === 'codex' && (!entry || typeof entry !== 'object' || !isCodexResponseEntry(entry as Record<string, unknown>))) ||
           typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp))) continue
       if (normalizeAgentLogEntry(entry).some(event =>
         event.kind === 'message' && event.role === 'assistant' && event.text.trim())) return timestamp

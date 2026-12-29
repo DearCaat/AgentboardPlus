@@ -153,6 +153,7 @@ export interface SessionDatabase {
   // App settings
   getAppSetting: (key: string) => string | null
   setAppSetting: (key: string, value: string) => void
+  deleteAppSetting?: (key: string) => void
   close: () => void
 }
 
@@ -392,6 +393,9 @@ function initializeConnection(
   )
   const upsertAppSetting = db.prepare(
     'INSERT OR REPLACE INTO app_settings (key, value) VALUES ($key, $value)'
+  )
+  const removeAppSetting = db.prepare(
+    'DELETE FROM app_settings WHERE key = $key'
   )
 
   const api: SessionDatabase = {
@@ -658,6 +662,9 @@ function initializeConnection(
     },
     setAppSetting: (key, value) => {
       upsertAppSetting.run({ $key: key, $value: value })
+    },
+    deleteAppSetting: (key) => {
+      removeAppSetting.run({ $key: key })
     },
     close: () => {
       try {
