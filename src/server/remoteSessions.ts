@@ -61,6 +61,7 @@ interface RemoteHostSnapshot extends RemoteHostCatalog {
   ok: boolean
   error?: string
   sshError?: boolean
+  captureFailed?: boolean
   detachedWsSessions?: Set<string>
 }
 
@@ -227,9 +228,26 @@ export class RemoteSessionPoller {
       const previousById = new Map(previous.lastSuccessful.sessions.map(session => [session.id, session]))
       for (const session of snapshot.sessions) {
         const last = previousById.get(session.id)
-        if (!session.lastResponseAt && last && session.agentSessionId &&
-            last.agentSessionId === session.agentSessionId && last.remoteTmuxIdentity === session.remoteTmuxIdentity &&
-            last.createdAt === session.createdAt) session.lastResponseAt = last.lastResponseAt
+        if (!last || last.remoteTmuxIdentity !== session.remoteTmuxIdentity || last.createdAt !== session.createdAt) {
+          continue
+        }
+        if (snapshot.captureFailed) {
+          if (!session.agentType && last.agentType) session.agentType = last.agentType
+          if (!session.agentSessionId && last.agentSessionId) session.agentSessionId = last.agentSessionId
+          if (!session.liveAgentSessionId && last.liveAgentSessionId) session.liveAgentSessionId = last.liveAgentSessionId
+          if (!session.codexFooterSessionId && last.codexFooterSessionId) session.codexFooterSessionId = last.codexFooterSessionId
+          if (!session.codexFooterShortId && last.codexFooterShortId) session.codexFooterShortId = last.codexFooterShortId
+          if (!session.codexIdentityPane && last.codexIdentityPane) session.codexIdentityPane = last.codexIdentityPane
+          if (!session.harnessLaunchFlags && last.harnessLaunchFlags) session.harnessLaunchFlags = last.harnessLaunchFlags
+          if (!session.lastResponseAt && last.lastResponseAt &&
+              (!session.agentSessionId || last.agentSessionId === session.agentSessionId)) {
+            session.lastResponseAt = last.lastResponseAt
+          }
+          continue
+        }
+        if (!session.lastResponseAt && session.agentSessionId && last.agentSessionId === session.agentSessionId) {
+          session.lastResponseAt = last.lastResponseAt
+        }
       }
     }
 
@@ -549,10 +567,10 @@ async function captureRemotePaneStatus(
   codexIds: Record<string, string>,
   agyIds: Record<string, string> = {},
   codexPrefixes: Record<string, string> = {},
-): Promise<void> {
+): Promise<boolean> {
   const separator = crypto.randomUUID()
   let cmd = buildBatchCaptureCommand(sessions, separator)
-  if (!cmd) return
+  if (!cmd) return true
   const probeMarker = separator + ':harness'
   const probeKeys = sessions.flatMap(session => {
     const key = paneKeys.get(session.id)
@@ -586,12 +604,12 @@ async function captureRemotePaneStatus(
       exitCode,
       stderr: stderr.slice(0, 500),
     })
-    return
+    return false
   }
 
   const probeIndex = stdout.lastIndexOf(probeMarker + '\n')
   if (probeIndex >= 0) {
-    applyRemoteHarnessMetadata(sessions, paneKeys, stdout.slice(probeIndex + probeMarker.length + 1))
+    applyRemoteHarnessMetadata(sessions, paneKeys, stdout.slice(probeIndex + probeMarker.length + 1), codexIds)
   }
   const screen = probeIndex >= 0 ? stdout.slice(0, probeIndex) : stdout
   const captures = parseBatchCaptureOutput(screen, sessions, separator)
@@ -663,6 +681,7 @@ async function captureRemotePaneStatus(
     Date.now(),
     config.workingGracePeriodMs
   )
+  return true
 }
 
 async function pollHost(
@@ -735,6 +754,7 @@ async function pollHost(
   const sessions = parseTmuxWindows(host, stdout, tmuxSessionPrefix, discoverPrefixes, paneKeys)
 
   // Capture pane content and enrich with inferred status
+  let captureFailed = false
   if (sessions.length > 0) {
     const codexIds: Record<string, string> = {}
     const codexPrefixes: Record<string, string> = {}
@@ -742,12 +762,16 @@ async function pollHost(
     const previousById = new Map(previousSessions.map(session => [session.id, session]))
     for (const session of sessions) {
       const pane = paneKeys.get(session.id)
+      const previous = previousById.get(session.id)
+      const sameIdentity = Boolean(
+        previous &&
+        previous.remoteTmuxIdentity === session.remoteTmuxIdentity &&
+        previous.createdAt === session.createdAt &&
+        (!previous.codexIdentityPane || previous.codexIdentityPane === pane)
+      )
       if (session.agentType === 'codex') {
-        const previous = previousById.get(session.id)
-        const sameIdentity = previous?.remoteTmuxIdentity === session.remoteTmuxIdentity &&
-          previous?.createdAt === session.createdAt && previous?.codexIdentityPane === pane
-        const observed = sameIdentity ? previous.codexFooterSessionId : undefined
-        const observedShort = sameIdentity ? previous.codexFooterShortId : undefined
+        const observed = sameIdentity ? previous?.codexFooterSessionId : undefined
+        const observedShort = sameIdentity ? previous?.codexFooterShortId : undefined
         session.codexIdentityPane = pane
         session.codexFooterSessionId = observed
         session.codexFooterShortId = observedShort
@@ -767,6 +791,12 @@ async function pollHost(
         } else if (pane && observedShort) {
           codexPrefixes[pane] = observedShort
         }
+      } else if (!session.agentType && previous?.agentType === 'codex' && sameIdentity) {
+        const observed = previous.codexFooterSessionId
+        if (pane && observed && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(observed)) {
+          session.codexIdentityPane = pane
+          codexIds[pane] = observed
+        }
       } else if (session.agentType === 'antigravity') {
         const id = session.agentSessionId ?? boundCodexId?.(session)
         if (pane && id && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) {
@@ -774,13 +804,23 @@ async function pollHost(
         }
       }
     }
-    await captureRemotePaneStatus(sessions, paneKeys, host, sshOptions, timeoutMs, codexIds, agyIds, codexPrefixes)
+    captureFailed = !(await captureRemotePaneStatus(
+      sessions,
+      paneKeys,
+      host,
+      sshOptions,
+      timeoutMs,
+      codexIds,
+      agyIds,
+      codexPrefixes,
+    ))
   }
 
   return {
     host,
     sessions,
     ok: true,
+    captureFailed,
     detachedWsSessions,
     updatedAt: Date.now(),
   }
@@ -855,7 +895,7 @@ function parseTmuxWindows(
 
     const stableId = windowId?.trim() || windowIndex
     const tmuxWindow = `${sessionName}:${stableId}`
-    const createdAt = toIsoFromSeconds(createdRaw, now)
+    const createdAt = toIsoFromSeconds(createdRaw?.trim() ? createdRaw : sessionCreated, now)
     const lastActivity = toIsoFromSeconds(activityRaw, now)
     const rawStartCommand = command || ''
     const normalizedCommand = normalizePaneStartCommand(rawStartCommand)

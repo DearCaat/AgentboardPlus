@@ -762,10 +762,26 @@ expected_panes = set(json.loads(sys.argv[1]))
 panes = {line.strip() for line in sys.stdin if line.strip() in expected_panes and pane_key.fullmatch(line.strip())}
 if not panes:
     sys.exit()
+def codex_root(pane_pid, snapshot):
+    rows, children = snapshot
+    pending = [pane_pid]
+    roots = []
+    while pending:
+        pid = pending.pop()
+        process = rows.get(pid)
+        if not process:
+            continue
+        if process[2] == "codex":
+            roots.append(pid)
+        else:
+            pending.extend(children.get(pid, ()))
+    return roots[0] if len(roots) == 1 else None
+
 before = processes()
 records = {}
 selected = {}
 selected_agy = {}
+selected_codex = {}
 for pane in panes:
     pane_pid = int(pane.rsplit(":", 1)[1])
     root = claude_root(pane_pid, before, records)
@@ -775,10 +791,14 @@ for pane in panes:
     agy_pid = agy_root(pane_pid, before)
     if agy_pid:
         selected_agy[pane] = (pane_pid, agy_pid, antigravity_home(agy_pid))
+        continue
+    codex_pid = codex_root(pane_pid, before)
+    if codex_pid:
+        selected_codex[pane] = (pane_pid, codex_pid)
 codex_panes = json.loads(sys.argv[2])
 agy_panes = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
 codex_prefixes = json.loads(sys.argv[4]) if len(sys.argv) > 4 else {}
-if not selected and not codex_panes and not selected_agy and not codex_prefixes:
+if not selected and not codex_panes and not selected_agy and not codex_prefixes and not selected_codex:
     sys.exit()
 agy_pid_homes = {pid: home for _, pid, home in selected_agy.values()}
 agy_locks_before = agy_locks(agy_pid_homes)
@@ -861,10 +881,19 @@ agy_owners = defaultdict(set)
 for item in agy_identities.values():
     if item["sessionId"]:
         agy_owners[item["sessionId"]].add(item["pid"])
+codex_discovered = {}
+for pane, (pane_pid, pid) in selected_codex.items():
+    if pane in codex_roots or pane in codex_prefix_roots:
+        continue
+    if (before[0][pane_pid] == after[0].get(pane_pid)
+        and before[0][pid] == after[0].get(pid)
+        and codex_root(pane_pid, after) == pid):
+        codex_discovered[pane] = pid
 all_pids = (
     {item["pid"] for item in identities.values()}
     | {pid for pid, _ in codex_roots.values()}
     | {pid for pid, _, _ in codex_prefix_roots.values()}
+    | set(codex_discovered.values())
     | {item["pid"] for item in agy_identities.values()}
 )
 argv_map = read_argv_map(all_pids)
@@ -897,6 +926,13 @@ for pane, (pid, prefix, resolved) in codex_prefix_roots.items():
             "lastResponseAt": None,
             "launchFlags": flags,
         }
+for pane, pid in codex_discovered.items():
+    result[pane] = {
+        "agentType": "codex",
+        "sessionId": None,
+        "lastResponseAt": None,
+        "launchFlags": extract_launch_flags("codex", argv_map.get(pid)),
+    }
 for pane, item in agy_identities.items():
     if item["sessionId"] and len(agy_owners[item["sessionId"]]) > 1:
         item["sessionId"] = None
@@ -935,7 +971,12 @@ export function remoteHarnessProbeCommand(
 
 const fullUuidRe = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
-export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<string, string>, payload: string): void {
+export function applyRemoteHarnessMetadata(
+  sessions: Session[],
+  paneKeys: Map<string, string>,
+  payload: string,
+  expectedCodexIds?: Record<string, string>,
+): void {
   let identities: Record<string, unknown>
   try {
     identities = JSON.parse(payload)
@@ -984,7 +1025,14 @@ export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<st
       ? agentType as NonNullable<Session['agentType']>
       : undefined
     if (detectedType && session.agentType && session.agentType !== detectedType) continue
-    session.agentType ??= detectedType ?? 'claude'
+    const expectedCodexId = expectedCodexIds?.[pane]
+    const matchedExpectedCodex =
+      !session.agentType &&
+      !detectedType &&
+      typeof expectedCodexId === 'string' &&
+      typeof sessionId === 'string' &&
+      sessionId === expectedCodexId
+    session.agentType ??= detectedType ?? (matchedExpectedCodex ? 'codex' : 'claude')
     if (Array.isArray(launchFlags)) {
       const cleaned = launchFlags
         .filter((token): token is string => typeof token === 'string' && token.length > 0 && token.length <= 256 && !token.includes("\0") && !/[\r\n]/.test(token))
@@ -1009,6 +1057,9 @@ export function applyRemoteHarnessMetadata(sessions: Session[], paneKeys: Map<st
         session.agentSessionId = sessionId
         session.lastResponseAt = validResponseAt
         continue
+      }
+      if (matchedExpectedCodex) {
+        session.agentSessionId = sessionId
       }
       if (session.agentSessionId !== sessionId) continue
     }

@@ -2023,7 +2023,7 @@ describe('applyRemoteHarnessMetadata', () => {
   test('parseTmuxWindows ignores stale resume command when shell-fallback window returned to plain shell', () => {
     const staleId = '01a27a71-bcf9-7692-ac1e-4eeef74eed91'
     const startCmd = `"\${SHELL:-/bin/sh}" -lic 'codex resume ${staleId}'; exec "\${SHELL:-/bin/sh}" -l`
-    const escapedStartCmd = '"\"\\${SHELL:-/bin/sh}\" -lic \'codex resume ' + staleId + '\'; exec \"\\${SHELL:-/bin/sh}\" -l"'
+    const escapedStartCmd = '"\\"\\${SHELL:-/bin/sh}\\" -lic \'codex resume ' + staleId + '\'; exec \\"\\${SHELL:-/bin/sh}\\" -l"'
     const output = [
       windowLine(['s1', '0', '@1', 'w1', '/app', '1706745600', '1706745000', startCmd]) + joinTmuxFields(['', 'bash', '1001']),
       windowLine(['s2', '0', '@2', 'w2', '/app', '1706745600', '1706745000', startCmd]) + joinTmuxFields(['', 'zsh', '1002']),
@@ -2146,6 +2146,288 @@ describe('applyRemoteHarnessMetadata', () => {
       const probeCmd = capturedCmds.find(c => c.includes('python3')) ?? ''
       expect(probeCmd).toContain(newShort)
       expect(probeCmd).not.toContain(staleId)
+    } finally {
+      Bun.spawn = originalSpawn
+    }
+  })
+
+  test('parseTmuxWindows falls back to session_created when window_creation_time is empty', () => {
+    const emptyCreated = windowLine(['work', '0', '@1', 'work', '/app', '1706745600', '', 'claude']) +
+      joinTmuxFields(['', 'claude', '1001'])
+    const explicitCreated = windowLine(['work', '1', '@2', 'work2', '/app', '1706745600', '1706745000', 'claude']) +
+      joinTmuxFields(['', 'claude', '1002'])
+    const sessions = parseTmuxWindows('remote-host', [emptyCreated, explicitCreated].join('\n'), 'agentboard', [])
+    expect(sessions).toHaveLength(2)
+    expect(sessions[0].createdAt).toBe(toIsoFromSeconds('1706744900', 0))
+    expect(sessions[1].createdAt).toBe(toIsoFromSeconds('1706745000', 0))
+  })
+
+  test('pollOne preserves verified harness metadata on transient capture failure and clears it once capture succeeds without harness', async () => {
+    const originalSpawn = Bun.spawn
+    const claudeId = '675f1263-2432-406c-ad5e-0fbcf9b77cb0'
+    const claudeAt = '2026-12-29T07:11:26.076Z'
+    const staleCodexId = '01a2b6b5-1803-7940-ae0a-8aa6f93ebab2'
+    const liveCodexId = '01a2bc02-8196-70a2-84da-a1e2135d4024'
+    const codexAt = '2026-12-29T04:04:47.019Z'
+    const listOutput = [
+      windowLine(['infra', '0', '@12', 'infra', '/app', '1706745600', '', 'exec "${SHELL:-/bin/sh}" -l']) +
+        joinTmuxFields(['', '2.1.358-deadbeef', '49759']),
+      windowLine(['dir', '0', '@0', 'dir', '/app', '1706745600', '', `codex resume ${staleCodexId}`]) +
+        joinTmuxFields(['', 'codex', '444']),
+    ].join('\n')
+
+    let captureExitCode = 1
+    Bun.spawn = ((args: string[]) => {
+      const cmd = args.join(' ')
+      const isList = cmd.includes('list-windows') && !cmd.includes('python3')
+      if (isList) {
+        return {
+          exited: Promise.resolve(0),
+          stdout: new Response(listOutput).body,
+          stderr: new Response('').body,
+          kill() {},
+        } as unknown as ReturnType<typeof Bun.spawn>
+      }
+      if (captureExitCode !== 0) {
+        return {
+          exited: Promise.resolve(captureExitCode),
+          stdout: new Response('Internal error (trace_id: abcdef)\r\n').body,
+          stderr: new Response('').body,
+          kill() {},
+        } as unknown as ReturnType<typeof Bun.spawn>
+      }
+      const markerMatch = cmd.match(/([0-9a-f-]{36}:harness)/i)
+      const marker = markerMatch?.[1] ?? 'm:harness'
+      return {
+        exited: Promise.resolve(0),
+        stdout: new Response(`${marker}\n{}\n`).body,
+        stderr: new Response('').body,
+        kill() {},
+      } as unknown as ReturnType<typeof Bun.spawn>
+    }) as unknown as typeof Bun.spawn
+
+    try {
+      const createdAt = toIsoFromSeconds('1706744900', 0)
+      const poller = new RemoteSessionPoller({
+        hosts: ['remote-host'],
+        pollIntervalMs: 60_000,
+        timeoutMs: 4_000,
+        staleAfterMs: 30_000,
+        tmuxSessionPrefix: 'agentboard',
+        discoverPrefixes: [],
+        loadSnapshot: () => ({
+          host: 'remote-host',
+          ok: true,
+          updatedAt: Date.now(),
+          sessions: [
+            {
+              id: 'remote:remote-host:infra:@12',
+              name: 'infra',
+              tmuxWindow: 'infra:@12',
+              source: 'external',
+              projectPath: '/app',
+              status: 'waiting',
+              lastActivity: toIsoFromSeconds('1706745600', 0),
+              createdAt,
+              command: 'exec "${SHELL:-/bin/sh}" -l',
+              remote: true,
+              host: 'remote-host',
+              remoteTmuxIdentity: '$1:1954:1706744900',
+              agentType: 'claude',
+              agentSessionId: claudeId,
+              liveAgentSessionId: claudeId,
+              lastResponseAt: claudeAt,
+              harnessLaunchFlags: ['--dangerously-skip-permissions'],
+            },
+            {
+              id: 'remote:remote-host:dir:@0',
+              name: 'dir',
+              tmuxWindow: 'dir:@0',
+              source: 'external',
+              projectPath: '/app',
+              status: 'waiting',
+              lastActivity: toIsoFromSeconds('1706745600', 0),
+              createdAt,
+              command: `codex resume ${staleCodexId}`,
+              remote: true,
+              host: 'remote-host',
+              remoteTmuxIdentity: '$1:1954:1706744900',
+              agentType: 'codex',
+              agentSessionId: liveCodexId,
+              liveAgentSessionId: liveCodexId,
+              codexFooterSessionId: liveCodexId,
+              codexIdentityPane: '1954:@0:444',
+              lastResponseAt: codexAt,
+            },
+          ],
+        }),
+      })
+
+      await (poller as unknown as { pollOne: (h: string) => Promise<void> }).pollOne('remote-host')
+      const afterFail = new Map(poller.getSessions().map(s => [s.id, s]))
+      const infraAfterFail = afterFail.get('remote:remote-host:infra:@12')!
+      expect(infraAfterFail.agentType).toBe('claude')
+      expect(infraAfterFail.agentSessionId).toBe(claudeId)
+      expect(infraAfterFail.liveAgentSessionId).toBe(claudeId)
+      expect(infraAfterFail.lastResponseAt).toBe(claudeAt)
+      expect(infraAfterFail.harnessLaunchFlags).toEqual(['--dangerously-skip-permissions'])
+
+      const dirAfterFail = afterFail.get('remote:remote-host:dir:@0')!
+      expect(dirAfterFail.agentSessionId).toBe(liveCodexId)
+      expect(dirAfterFail.liveAgentSessionId).toBe(liveCodexId)
+      expect(dirAfterFail.codexFooterSessionId).toBe(liveCodexId)
+      expect(dirAfterFail.lastResponseAt).toBe(codexAt)
+
+      captureExitCode = 0
+      await (poller as unknown as { pollOne: (h: string) => Promise<void> }).pollOne('remote-host')
+      const afterRecover = new Map(poller.getSessions().map(s => [s.id, s]))
+      const infraAfterRecover = afterRecover.get('remote:remote-host:infra:@12')!
+      expect(infraAfterRecover.agentType).toBeUndefined()
+      expect(infraAfterRecover.agentSessionId).toBeUndefined()
+      expect(infraAfterRecover.lastResponseAt).toBeUndefined()
+    } finally {
+      Bun.spawn = originalSpawn
+    }
+  })
+
+  test.skipIf(process.platform !== 'linux' || !Bun.which('python3'))('remoteHarnessProbeCommand auto-discovers codex behind a shell wrapper', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'agentboard-codex-wrapper-'))
+    const codexBin = join(directory, 'codex')
+    symlinkSync('/bin/sleep', codexBin)
+    const wrapper = join(directory, 'wrapper.sh')
+    writeFileSync(wrapper, `#!/bin/sh\n"${codexBin}" 30\n`)
+    const proc = Bun.spawn(['/bin/sh', wrapper], { stdout: 'ignore', stderr: 'ignore' })
+    try {
+      await new Promise(resolve => setTimeout(resolve, 150))
+      const pane = '100:@19:' + proc.pid
+      const marker = 'marker:harness'
+      const cmd = "tmux() { printf '%s\\n' '" + pane + "'; }; " + remoteHarnessProbeCommand(marker, [pane], {}, {}, {})
+      const res = Bun.spawnSync(['/bin/sh', '-c', cmd], { stdout: 'pipe', stderr: 'pipe' })
+      expect(res.exitCode).toBe(0)
+      const payload = res.stdout.toString().split('\n')[1] ?? ''
+      const parsed = payload ? JSON.parse(payload) : {}
+      expect(parsed[pane]).toEqual({
+        agentType: 'codex',
+        sessionId: null,
+        lastResponseAt: null,
+        launchFlags: [],
+      })
+    } finally {
+      proc.kill()
+      await proc.exited
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('pollOne resolves wrapper-launched codex via footer on poll 1, reuses single SSH on poll 2, and clears on exit', async () => {
+    const originalSpawn = Bun.spawn
+    const fullId = '01a2c092-1111-7692-ac1e-4eeef74eed92'
+    const shortId = '01a2c092'
+    const firstAt = '2026-12-29T07:05:00.000Z'
+    const secondAt = '2026-12-29T07:09:00.000Z'
+    const tmuxLine = windowLine(['gate', '0', '@19', 'gate', '/app', '1706745600', '', 'exec "${SHELL:-/bin/sh}" -l']) +
+      joinTmuxFields(['', 'bash', '366122'])
+    const pane = '1954:@19:366122'
+
+    let mode: 'poll1' | 'poll2' | 'exited' = 'poll1'
+    let spawnCount = 0
+    const probeCmds: string[] = []
+    Bun.spawn = ((args: string[]) => {
+      spawnCount += 1
+      const cmd = args.join(' ')
+      const isList = cmd.includes('list-windows') && !cmd.includes('python3')
+      if (isList) {
+        return {
+          exited: Promise.resolve(0),
+          stdout: new Response(tmuxLine).body,
+          stderr: new Response('').body,
+          kill() {},
+        } as unknown as ReturnType<typeof Bun.spawn>
+      }
+      probeCmds.push(cmd)
+      const markerMatch = cmd.match(/([0-9a-f-]{36}):harness/i)
+      const sep = markerMatch?.[1] ?? 'sep'
+      const marker = `${sep}:harness`
+      const isFollowUp = !cmd.includes('capture-pane')
+      if (mode === 'poll1') {
+        if (!isFollowUp) {
+          const payload = JSON.stringify({
+            [pane]: { agentType: 'codex', sessionId: null, lastResponseAt: null, launchFlags: ['--yolo'] },
+          })
+          return {
+            exited: Promise.resolve(0),
+            stdout: new Response(`› \n  gpt-5.4 · ${shortId}\n${sep}\n${marker}\n${payload}\n`).body,
+            stderr: new Response('').body,
+            kill() {},
+          } as unknown as ReturnType<typeof Bun.spawn>
+        }
+        const payload = JSON.stringify({
+          [pane]: { agentType: 'codex', sessionId: fullId, resolvedFromPrefix: shortId, lastResponseAt: firstAt, launchFlags: ['--yolo'] },
+        })
+        return {
+          exited: Promise.resolve(0),
+          stdout: new Response(`${marker}\n${payload}\n`).body,
+          stderr: new Response('').body,
+          kill() {},
+        } as unknown as ReturnType<typeof Bun.spawn>
+      }
+      if (mode === 'poll2') {
+        const payload = JSON.stringify({
+          [pane]: { sessionId: fullId, lastResponseAt: secondAt, launchFlags: ['--yolo'] },
+        })
+        return {
+          exited: Promise.resolve(0),
+          stdout: new Response(`› \n  gpt-5.4 · ${shortId}\n${sep}\n${marker}\n${payload}\n`).body,
+          stderr: new Response('').body,
+          kill() {},
+        } as unknown as ReturnType<typeof Bun.spawn>
+      }
+      return {
+        exited: Promise.resolve(0),
+        stdout: new Response(`user@host:/app$ \n${sep}\n${marker}\n{}\n`).body,
+        stderr: new Response('').body,
+        kill() {},
+      } as unknown as ReturnType<typeof Bun.spawn>
+    }) as unknown as typeof Bun.spawn
+
+    try {
+      const poller = new RemoteSessionPoller({
+        hosts: ['remote-host'],
+        pollIntervalMs: 60_000,
+        timeoutMs: 4_000,
+        staleAfterMs: 30_000,
+        tmuxSessionPrefix: 'agentboard',
+        discoverPrefixes: [],
+      })
+
+      await (poller as unknown as { pollOne: (h: string) => Promise<void> }).pollOne('remote-host')
+      let s = poller.getSessions()[0]
+      expect(s.agentType).toBe('codex')
+      expect(s.agentSessionId).toBe(fullId)
+      expect(s.liveAgentSessionId).toBe(fullId)
+      expect(s.codexFooterSessionId).toBe(fullId)
+      expect(s.lastResponseAt).toBe(firstAt)
+      expect(s.harnessLaunchFlags).toEqual(['--yolo'])
+
+      mode = 'poll2'
+      spawnCount = 0
+      probeCmds.length = 0
+      await (poller as unknown as { pollOne: (h: string) => Promise<void> }).pollOne('remote-host')
+      expect(spawnCount).toBe(2)
+      expect(probeCmds[0]).toContain(fullId)
+      s = poller.getSessions()[0]
+      expect(s.agentType).toBe('codex')
+      expect(s.agentSessionId).toBe(fullId)
+      expect(s.liveAgentSessionId).toBe(fullId)
+      expect(s.lastResponseAt).toBe(secondAt)
+
+      mode = 'exited'
+      await (poller as unknown as { pollOne: (h: string) => Promise<void> }).pollOne('remote-host')
+      s = poller.getSessions()[0]
+      expect(s.agentType).toBeUndefined()
+      expect(s.agentSessionId).toBeUndefined()
+      expect(s.liveAgentSessionId).toBeUndefined()
+      expect(s.lastResponseAt).toBeUndefined()
     } finally {
       Bun.spawn = originalSpawn
     }
