@@ -197,3 +197,51 @@ describe('selectedSnapshotText with joins', () => {
     expect(selectedSnapshotText(['  a wrapped', '  row'], { line: 0, col: 0 }, { line: 1, col: Infinity })).toBe('a wrapped\nrow')
   })
 })
+
+describe('findWrappedRows on CJK and mixed-language text', () => {
+  test('rejoins wrapped Chinese prose seamlessly without inserting an ASCII space', () => {
+    const rows = [
+      '  我实际调用了新版 mobius-1，完成了 25 个合',
+      '  成测试请求，包括 box、span、extract。',
+    ]
+    const joins = findWrappedRows(rows, 44, 44)
+    expect(joins).toEqual([''])
+    expect(selectedSnapshotText(rows, { line: 0, col: 0 }, { line: 1, col: Infinity }, joins))
+      .toBe('我实际调用了新版 mobius-1，完成了 25 个合成测试请求，包括 box、span、extract。')
+  })
+
+  test('does not falsely join a short Chinese heading with a long space-less Chinese paragraph', () => {
+    const rows = [
+      '  ## 3. Mobius 的扩展',
+      '  这是一段没有空格的中文正文应保持独立段落。',
+    ]
+    expect(findWrappedRows(rows, 50, 50)).toEqual([null])
+  })
+
+  test('joins Chinese ending with ASCII word start using a space when wrapped', () => {
+    const rows = [
+      '  我实际调用了新版模型并完成了全部合成测试',
+      '  mobius-1 验证通过。',
+    ]
+    // row 0 width = 2 + 20*2 = 42; next ASCII unit "mobius-1" width = 8; 42 + 1 + 8 = 51 > 48
+    const joins = findWrappedRows(rows, 48, 48)
+    expect(joins).toEqual([' '])
+  })
+
+  test('joins seamlessly across fullwidth Chinese punctuation boundaries', () => {
+    const rows = [
+      '  我实际调用了新版模型完成了全部的测试任务，',
+      '  mobius-1 验证通过。',
+    ]
+    const joins = findWrappedRows(rows, 48, 48)
+    expect(joins).toEqual([''])
+  })
+
+  test('does not join a space-less Chinese line with a following code statement', () => {
+    const rows = [
+      '  这是一行刚好填满宽度的中文注释说明文字用来测试',
+      '  print(total)',
+    ]
+    expect(findWrappedRows(rows, 50, 50)).toEqual([null])
+  })
+})

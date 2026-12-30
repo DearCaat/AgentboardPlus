@@ -78,6 +78,12 @@ interface SessionRailProps {
   sendMessage?: SendClientMessage
   subscribe?: SubscribeServerMessage
   onRefreshView?: () => void
+  onSelectText?: () => void
+  snapshotActions?: {
+    onDone: () => void
+    onRefresh: () => void
+    busy: boolean
+  }
 }
 
 const segmentButton =
@@ -148,6 +154,8 @@ export default function SessionRail({
   sendMessage,
   subscribe,
   onRefreshView,
+  onSelectText,
+  snapshotActions,
 }: SessionRailProps) {
   const t = useTranslation()
   const locale = useLocale((s) => s.locale)
@@ -207,6 +215,7 @@ export default function SessionRail({
     (showProjectName && !!hibernatingProjectLeaf)
 
   const hasTransients =
+    (!!snapshotActions && !!session) ||
     (selectionReady && !!session) ||
     (isTmuxCopyMode && !!session) ||
     (showJumpToBottom && !!session)
@@ -525,6 +534,31 @@ export default function SessionRail({
 
       {/* Right: transient segments | connection, actions */}
       <div className="flex shrink-0 items-center gap-2.5">
+        {snapshotActions && session && (
+          <span className={`${transientPill} cursor-default`}>
+            <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-accent" />
+            {t('Select text')}
+            <button
+              type="button"
+              disabled={snapshotActions.busy}
+              onClick={snapshotActions.onRefresh}
+              className="flex h-5 items-center rounded px-1 font-medium text-secondary hover:text-primary disabled:opacity-50"
+              title={t('Refresh text')}
+              aria-label={t('Refresh text')}
+            >
+              {t('Refresh')}
+            </button>
+            <button
+              type="button"
+              onClick={snapshotActions.onDone}
+              className="flex h-5 items-center rounded px-1 font-medium text-accent hover:text-primary"
+              title={t('Done selecting text')}
+              aria-label={t('Done selecting text')}
+            >
+              {t('Done')}
+            </button>
+          </span>
+        )}
         {selectionReady && session && (
           <span className={`${transientPill} cursor-default`}>
             <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-accent" />
@@ -599,6 +633,17 @@ export default function SessionRail({
             className={`${segmentButton} border border-border bg-surface text-secondary hover:bg-hover hover:text-primary`}
           >
             {t('Wake')}
+          </button>
+        )}
+        {session && onSelectText && !snapshotActions && (
+          <button
+            type="button"
+            onClick={onSelectText}
+            className={iconButtonClass('neutral')}
+            title={t('Select text ({shortcut})', { shortcut: `${modDisplay}S` })}
+            aria-label={t('Select text')}
+          >
+            <Copy01Icon width={ICON_SIZE.default} height={ICON_SIZE.default} />
           </button>
         )}
         {session && canHibernate && (

@@ -397,6 +397,8 @@ export const zhCN: Readonly<Record<string, string>> = {
   "Copy mode": "复制模式",
   "Copy selection": "复制选中文本",
   "Select text": "选择文本",
+  "Select text ({shortcut})": "选择文本（{shortcut}）",
+  "Frozen for selection · Copy or press Esc": "已冻结便于复制 · 复制或按 Esc 退出",
   "Selection ready": "已选中文本",
   "Exit copy mode": "退出复制模式",
   "Exit tmux copy mode and return to live output": "退出 tmux 复制模式并回到实时输出",

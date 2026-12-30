@@ -286,4 +286,36 @@ describe('SessionRail', () => {
     expect(count).toBeDefined()
     expect(count!.props.className).toContain('text-xs')
   })
+
+  test('exposes desktop Select text button and snapshot Refresh/Done controls', () => {
+    const onSelectText = mock(() => {})
+    const renderer = render(railProps({ onSelectText }))
+    const selectBtn = renderer.root
+      .findAllByType('button')
+      .find((btn) => btn.props['aria-label'] === 'Select text')
+    expect(selectBtn).toBeDefined()
+    act(() => { selectBtn!.props.onClick() })
+    expect(onSelectText).toHaveBeenCalledTimes(1)
+
+    const onRefresh = mock(() => {})
+    const onDone = mock(() => {})
+    const openRenderer = render(railProps({
+      onSelectText,
+      snapshotActions: { onRefresh, onDone, busy: false },
+    }))
+    const refreshBtn = openRenderer.root
+      .findAllByType('button')
+      .find((btn) => btn.props['aria-label'] === 'Refresh text')
+    const doneBtn = openRenderer.root
+      .findAllByType('button')
+      .find((btn) => btn.props['aria-label'] === 'Done selecting text')
+    expect(refreshBtn).toBeDefined()
+    expect(doneBtn).toBeDefined()
+    act(() => {
+      refreshBtn!.props.onClick()
+      doneBtn!.props.onClick()
+    })
+    expect(onRefresh).toHaveBeenCalledTimes(1)
+    expect(onDone).toHaveBeenCalledTimes(1)
+  })
 })

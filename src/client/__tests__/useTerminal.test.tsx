@@ -110,12 +110,19 @@ class TerminalMock {
     this.focusCalls += 1
   }
 
+  selectionChangeHandler: (() => void) | null = null
+
   hasSelection() {
     return this.selection.length > 0
   }
 
   getSelection() {
     return this.selection
+  }
+
+  onSelectionChange(handler: () => void) {
+    this.selectionChangeHandler = handler
+    return { dispose: () => { this.selectionChangeHandler = null } }
   }
 
   refreshCalls: Array<[number, number]> = []
@@ -5681,6 +5688,34 @@ describe('terminal parser readiness', () => {
       h.close()
       globalAny.window.setTimeout = originalSetTimeout
       globalAny.window.clearTimeout = originalClearTimeout
+    }
+  })
+
+  test('defers mouse-tracking protocol rewrite while a selection is active and flushes once cleared', async () => {
+    const h = await mount()
+    try {
+      const term = h.terminal
+      expect(term).toBeDefined()
+      term.modes.mouseTrackingMode = 'none'
+      term.selection = 'selected lines'
+      const beforeWrites = term.writes.length
+
+      h.message({
+        type: 'tmux-copy-mode-status',
+        sessionId: 'A',
+        inCopyMode: false,
+        appMouse: true,
+      })
+
+      // Must not write mouse-tracking DECSET while selection is active
+      expect(term.writes.slice(beforeWrites).some((w) => w.includes('?1000h'))).toBe(false)
+
+      // Once selection clears, deferred mouse tracking is applied
+      term.selection = ''
+      act(() => { term.selectionChangeHandler?.() })
+      expect(term.writes.slice(beforeWrites).some((w) => w.includes('?1000h'))).toBe(true)
+    } finally {
+      h.close()
     }
   })
 

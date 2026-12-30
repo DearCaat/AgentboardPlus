@@ -17,7 +17,7 @@ import { useEscapeToClose } from '../hooks/useEscapeToClose'
 import { useEdgeSwipeToOpenDrawer } from '../hooks/useEdgeSwipeToOpenDrawer'
 import { useResolvedTheme, terminalThemes } from '../stores/themeStore'
 import { useSettingsStore, getFontFamily } from '../stores/settingsStore'
-import { isIOSDevice, getEffectiveModifier, getModifierDisplay } from '../utils/device'
+import { isIOSDevice, getEffectiveModifier, getModifierDisplay, matchesModifier } from '../utils/device'
 import { keepA11yRowsStable } from '../utils/a11yRowStability'
 import { MEASURE_PROBE_ATTR, watchSelectedRows } from '../utils/iosSelection'
 import { formatRelativeTime } from '../utils/time'
@@ -1220,6 +1220,27 @@ export default function Terminal({
     }
   }, [containerRef])
 
+  const handleCloseSnapshot = useCallback(() => {
+    snapshot.close()
+    handleRefocus()
+  }, [snapshot, handleRefocus])
+  useEscapeToClose(snapshotOpen && !showEndConfirm, handleCloseSnapshot)
+
+  // Desktop shortcut: [mod]+S toggles frozen "Select text" snapshot mode
+  useEffect(() => {
+    if (!session || isReadOnly) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== 'KeyS') return
+      if (!matchesModifier(event, getEffectiveModifier(shortcutModifier))) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (snapshotOpen) handleCloseSnapshot()
+      else handleSelectText()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [session, isReadOnly, shortcutModifier, snapshotOpen, handleCloseSnapshot, handleSelectText])
+
   const browserPaste = useBrowserPaste({ sessionId: session?.id ?? null,
     disabled: connectionStatus !== 'connected' || isReadOnly || !isInputReady || recoveryDraft.pending,
     fileUploadsAllowed: !isRemoteSession,
@@ -1501,7 +1522,9 @@ export default function Terminal({
         {session && snapshot.state.status !== 'closed' && (
           <TerminalSnapshotLayer state={snapshot.state} containerRef={containerRef} terminalRef={terminalRef}
             background={terminalTheme.background ?? '#000'} foreground={terminalTheme.foreground ?? '#fff'}
-            rejoinWrapped={rejoinWrapped} onCopied={snapshot.close} />
+            rejoinWrapped={rejoinWrapped} onCopied={handleCloseSnapshot}
+            onRefresh={snapshot.refresh} onDone={handleCloseSnapshot}
+            busy={snapshot.state.status === 'loading' || (snapshot.state.status === 'ready' && snapshot.state.refreshing)} />
         )}
         {session && !isReadOnly && !isInputReady && (
           <div
@@ -1721,6 +1744,12 @@ export default function Terminal({
         sendMessage={sendMessage}
         subscribe={subscribe}
         onRefreshView={retryAttach}
+        onSelectText={session && !isReadOnly ? handleSelectText : undefined}
+        snapshotActions={snapshotOpen ? {
+          onDone: handleCloseSnapshot,
+          onRefresh: snapshot.refresh,
+          busy: snapshot.state.status === 'loading' || (snapshot.state.status === 'ready' && snapshot.state.refreshing),
+        } : undefined}
       />
 
       {/* Mobile control strip */}

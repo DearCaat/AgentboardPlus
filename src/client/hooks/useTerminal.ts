@@ -20,6 +20,7 @@ import type { ConnectionStatus } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { copyText } from '../utils/copyText'
 import { copyTextWithResult } from '../utils/copyTextWithResult'
+import { extractTerminalSelectionText } from '../utils/terminalSelection'
 import { getEffectiveModifier, matchesModifier } from '../utils/device'
 import { bracketedPaste, sanitizeImagePath } from '../utils/paste'
 import { installMobileAutocorrect } from '../utils/mobileAutocorrect'
@@ -423,6 +424,9 @@ export function useTerminal({
   const [isTmuxCopyMode, setIsTmuxCopyMode] = useState(false)
   const appMouseRef = useRef<boolean>(false)
   const altScreenRef = useRef<boolean>(false)
+  const isPointerSelectingRef = useRef<boolean>(false)
+  const pendingMouseTrackingRef = useRef<boolean | null>(null)
+  const flushPendingMouseTrackingRef = useRef<() => void>(() => {})
   const wheelBoundsRef = useRef<Extract<ServerMessageWithDiagnostics, { type: 'tmux-copy-mode-status' }>['wheelBounds']>(undefined)
   const copyModeCheckTimer = useRef<number | null>(null)
   const clipboardOfferIdRef = useRef(0)
@@ -1023,19 +1027,41 @@ export function useTerminal({
     }
     container.addEventListener('mousedown', handleLinkMouseDown, true)
 
+    const getCleanSelection = (preserveRaw = false) => {
+      const rejoinWrapped =
+        terminal.buffer?.active?.type === 'alternate' ||
+        altScreenRef.current ||
+        Boolean(previewSession.current.agentType)
+      return extractTerminalSelectionText(terminal, { rejoinWrapped, preserveRaw })
+    }
+
     let selectionStart: { x: number; y: number } | null = null
     const startSelection = (event: PointerEvent) => {
       if (event.pointerType !== 'mouse' || event.button !== 0) return
       selectionStart = { x: event.clientX, y: event.clientY }
+      isPointerSelectingRef.current = true
     }
     const copyMouseSelection = (event: MouseEvent) => {
       const start = selectionStart
       selectionStart = null
-      if (!start || event.button !== 0) return
-      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 3) return
-      const text = terminal.getSelection()
+      isPointerSelectingRef.current = false
+      if (!start || event.button !== 0) {
+        flushPendingMouseTrackingRef.current()
+        return
+      }
+      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 3) {
+        flushPendingMouseTrackingRef.current()
+        return
+      }
+      const text = getCleanSelection(event.altKey)
       if (text.trim()) void copyTextWithResult(text)
+      flushPendingMouseTrackingRef.current()
     }
+    const selectionChangeDisposable = terminal.onSelectionChange?.(() => {
+      if (!terminal.hasSelection()) {
+        flushPendingMouseTrackingRef.current()
+      }
+    })
     // xterm finalizes or clears its selection in its mouseup handler.
     container.addEventListener('pointerdown', startSelection)
     window.addEventListener('mouseup', copyMouseSelection)
@@ -1106,7 +1132,7 @@ export function useTerminal({
       // modifier changes take effect without recreating the terminal.
       if (
         event.type === 'keydown' &&
-        /^(Digit[1-9]|Comma)$/.test(event.code) &&
+        /^(Digit[1-9]|Comma|KeyS)$/.test(event.code) &&
         matchesModifier(
           event,
           getEffectiveModifier(useSettingsStore.getState().shortcutModifier)
@@ -1115,12 +1141,12 @@ export function useTerminal({
         return false
       }
 
-      // Cmd/Ctrl+C: copy selection (only non-whitespace to avoid clearing images from clipboard)
+      // Cmd/Ctrl+C: copy cleaned selection (only non-whitespace to avoid clearing images from clipboard)
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c') {
         if (terminal.hasSelection()) {
-          const selection = terminal.getSelection()
-          if (selection?.trim() && navigator.clipboard) {
-            void navigator.clipboard.writeText(selection)
+          const selection = getCleanSelection(event.altKey)
+          if (selection?.trim()) {
+            void copyTextWithResult(selection)
           }
           return false
         }
@@ -1432,6 +1458,9 @@ export function useTerminal({
       hoveredLinkUrl = null
       // Remove link mousedown handler
       container.removeEventListener('mousedown', handleLinkMouseDown, true)
+      isPointerSelectingRef.current = false
+      pendingMouseTrackingRef.current = null
+      selectionChangeDisposable?.dispose?.()
       container.removeEventListener('pointerdown', startSelection)
       window.removeEventListener('mouseup', copyMouseSelection)
       // Remove paste intercept handler
@@ -2106,11 +2135,28 @@ export function useTerminal({
         // selectionService.disable() → clearSelection() — which destroys any
         // in-progress or completed selection and removes the mid-drag
         // document listeners. A same-mode rewrite is never safe.
+        const applyMouseTracking = (enable: boolean) => {
+          const current = terminalRef.current
+          if (!current) return
+          const mode = current.modes.mouseTrackingMode
+          if (enable ? mode !== 'drag' : mode !== 'none') {
+            writeTerminal(enable ? ENABLE_MOUSE_TRACKING : DISABLE_MOUSE_TRACKING)
+          }
+        }
+        flushPendingMouseTrackingRef.current = () => {
+          const pending = pendingMouseTrackingRef.current
+          const current = terminalRef.current
+          if (pending === null || !current || isPointerSelectingRef.current || current.hasSelection()) return
+          pendingMouseTrackingRef.current = null
+          applyMouseTracking(pending)
+        }
         const terminal = terminalRef.current
         if (terminal) {
-          const mode = terminal.modes.mouseTrackingMode
-          if (nextAppMouse ? mode !== 'drag' : mode !== 'none') {
-            writeTerminal(nextAppMouse ? ENABLE_MOUSE_TRACKING : DISABLE_MOUSE_TRACKING)
+          if (isPointerSelectingRef.current || terminal.hasSelection()) {
+            pendingMouseTrackingRef.current = nextAppMouse
+          } else {
+            pendingMouseTrackingRef.current = null
+            applyMouseTracking(nextAppMouse)
           }
         }
 

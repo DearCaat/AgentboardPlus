@@ -40,11 +40,14 @@ interface Props {
   rejoinWrapped: boolean
   /** Called after a copy made inside the layer has been written. */
   onCopied: () => void
+  onRefresh?: () => void
+  onDone?: () => void
+  busy?: boolean
 }
 
 const STOPPED_EVENTS = ['touchstart', 'touchmove', 'touchend', 'touchcancel'] as const
 
-export default function TerminalSnapshotLayer({ state, containerRef, terminalRef, background, foreground, rejoinWrapped, onCopied }: Props) {
+export default function TerminalSnapshotLayer({ state, containerRef, terminalRef, background, foreground, rejoinWrapped, onCopied, onRefresh, onDone, busy = false }: Props) {
   const t = useTranslation()
   const rootRef = useRef<HTMLDivElement | null>(null)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
@@ -193,6 +196,32 @@ export default function TerminalSnapshotLayer({ state, containerRef, terminalRef
           {state.status === 'loading'
             ? <><SpinnerIcon width={ICON_SIZE.pill} height={ICON_SIZE.pill} className="animate-spin" />{' '}{t('Capturing text')}</>
             : t('Could not capture the pane text')}
+        </div>
+      )}
+      {onDone && (
+        <div
+          data-testid="terminal-snapshot-desktop-bar"
+          className="hidden md:flex absolute top-2 right-3 z-10 select-none items-center gap-2 rounded-lg border border-border bg-elevated/95 px-2.5 py-1 text-xs text-secondary shadow-lg backdrop-blur-sm"
+        >
+          <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-accent" />
+          <span>{t('Frozen for selection · Copy or press Esc')}</span>
+          {onRefresh && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onRefresh}
+              className="rounded px-1.5 py-0.5 font-medium text-secondary hover:bg-hover hover:text-primary disabled:opacity-50"
+            >
+              {t('Refresh')}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onDone}
+            className="rounded bg-accent/15 px-1.5 py-0.5 font-medium text-accent hover:bg-accent/25"
+          >
+            {t('Done')}
+          </button>
         </div>
       )}
     </div>
